@@ -1415,15 +1415,30 @@ enum CompatDecision {
     WouldStub,
     WouldStubCheck,
     SkipNotPlugin,
+    Script,
+    NativeSkipped,
 }
 
-fn compat_decision(
-    _name: &str,
+/// Upstream carrier mirror (cli-rs docs/plugins.md "Where plugins are found"):
+/// plugin.toml contract 2.x -> script carrier; native libraries never load;
+/// any other plugin-like directory -> JS host (loads its TUI module if present).
+fn carrier_decision(
+    native_lib: Option<&str>,
+    script_contract: Option<&str>,
     plugin_like: bool,
     has_tui_file: bool,
     pkg_has_tui_export: bool,
     check_only: bool,
 ) -> CompatDecision {
+    if let Some(_lib) = native_lib {
+        return CompatDecision::NativeSkipped;
+    }
+    if let Some(contract) = script_contract {
+        if contract.starts_with("2.") || contract == "2" {
+            return CompatDecision::Script;
+        }
+        // contract 1.x is the desktop app's gui-experimental manifest: JS host path below.
+    }
     if !plugin_like {
         CompatDecision::SkipNotPlugin
     } else if has_tui_file || pkg_has_tui_export {
@@ -1433,6 +1448,93 @@ fn compat_decision(
     } else {
         CompatDecision::WouldStub
     }
+}
+
+fn plugin_toml_contract(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("contract") {
+            let rest = rest.trim_start().strip_prefix('=')?.trim();
+            let value = rest.trim_matches(|c| c == '"' || c == '\'');
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Verified on preview.6 (isolated-config experiment): upstream loader skips
+/// missing-TUI server-only directories cleanly, so stubs are only for older
+/// natives (or forced with --stub).
+fn stub_allowed_for(version: Option<&semver::Version>, force: bool) -> bool {
+    if force {
+        return true;
+    }
+    match version {
+        Some(v) => match parse_version_str("0.1.0-preview.6") {
+            Some(gate) => v < &gate,
+            None => true,
+        },
+        None => true,
+    }
+}
+
+fn log_line_is_plugin_failure(line: &str) -> bool {
+    line.contains("failed to load plugin")
+}
+
+fn upstream_log_dir() -> PathBuf {
+    if let Some(x) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(x).join("opencode").join("log");
+    }
+    home_dir().join(".local").join("share").join("opencode").join("log")
+}
+
+fn plugin_log_failures() -> Vec<String> {
+    let dir = upstream_log_dir();
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().map(|e| e == "log").unwrap_or(false) {
+                if let Ok(meta) = entry.metadata() {
+                    if let Ok(mtime) = meta.modified() {
+                        if newest.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+                            newest = Some((mtime, path));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let Some((_, path)) = newest else {
+        return Vec::new();
+    };
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(300);
+    lines[start..]
+        .iter()
+        .filter(|l| log_line_is_plugin_failure(l))
+        .map(|l| l.trim().to_string())
+        .collect()
+}
+
+#[allow(dead_code)]
+fn compat_decision(
+    _name: &str,
+    plugin_like: bool,
+    has_tui_file: bool,
+    pkg_has_tui_export: bool,
+    check_only: bool,
+) -> CompatDecision {
+    carrier_decision(None, None, plugin_like, has_tui_file, pkg_has_tui_export, check_only)
 }
 
 fn stub_content(name: &str) -> String {
@@ -1602,10 +1704,18 @@ struct PluginDirScan {
     warn_bad_pkg: bool,
     warn_detail: String,
     tui_source: String,
+    carrier_detail: String,
 }
 
 fn scan_one_plugin_dir(path: &Path, name: String, check_only: bool) -> PluginDirScan {
-    let plugin_like = ["index.js", "index.ts", "index.tsx", "index.mjs", "package.json"]
+    let native_lib = ["plugin.so", "plugin.dylib", "plugin.dll"]
+        .iter()
+        .find(|f| path.join(**f).is_file())
+        .map(|f| f.to_string());
+    let script_contract = fs::read_to_string(path.join("plugin.toml"))
+        .ok()
+        .and_then(|text| plugin_toml_contract(&text));
+    let plugin_like = ["index.js", "index.ts", "index.tsx", "index.mjs", "package.json", "plugin.toml", "init.js"]
         .iter()
         .any(|f| path.join(f).is_file());
     let mut tui_file: Option<String> = None;
@@ -1642,8 +1752,9 @@ fn scan_one_plugin_dir(path: &Path, name: String, check_only: bool) -> PluginDir
             }
         }
     }
-    let decision = compat_decision(
-        &name,
+    let decision = carrier_decision(
+        native_lib.as_deref(),
+        script_contract.as_deref(),
         plugin_like,
         tui_file.is_some(),
         pkg_export,
@@ -1656,6 +1767,17 @@ fn scan_one_plugin_dir(path: &Path, name: String, check_only: bool) -> PluginDir
     } else {
         String::new()
     };
+    let carrier_detail = match &decision {
+        CompatDecision::Script => format!(
+            "plugin.toml contract={}",
+            script_contract.as_deref().unwrap_or("?")
+        ),
+        CompatDecision::NativeSkipped => format!(
+            "{} (native libraries do not load upstream)",
+            native_lib.as_deref().unwrap_or("?native")
+        ),
+        _ => String::new(),
+    };
     PluginDirScan {
         name,
         path: path.to_path_buf(),
@@ -1664,6 +1786,7 @@ fn scan_one_plugin_dir(path: &Path, name: String, check_only: bool) -> PluginDir
         warn_bad_pkg,
         warn_detail,
         tui_source,
+        carrier_detail,
     }
 }
 
@@ -1694,6 +1817,7 @@ fn scan_plugins(
                 warn_bad_pkg: false,
                 warn_detail: String::new(),
                 tui_source: String::new(),
+                carrier_detail: String::new(),
             });
             continue;
         }
@@ -1712,10 +1836,7 @@ enum ConfiguredClass {
 fn cache_bases(root: &Path) -> Vec<PathBuf> {
     let mut bases: Vec<PathBuf> =
         vec![root.join(".cache").join("opencode").join("npm")];
-    let home = env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\nathan"));
+    let home = home_dir();
     let home_base = home.join(".cache").join("opencode").join("npm");
     if !bases[0].exists() && home_base.exists() {
         bases.push(home_base);
@@ -1929,6 +2050,8 @@ fn plugin_doctor_lines(paths: &Paths) -> Vec<String> {
     match scan_plugins(&paths.plugins_dir, true) {
         Ok(scans) => {
             let mut has_tui: usize = 0;
+            let mut script: usize = 0;
+            let mut native_skipped: usize = 0;
             let mut missing_tui: usize = 0;
             let mut skip: usize = 0;
             let mut warn: usize = 0;
@@ -1939,14 +2062,16 @@ fn plugin_doctor_lines(paths: &Paths) -> Vec<String> {
                         missing_tui += 1
                     }
                     CompatDecision::SkipNotPlugin => skip += 1,
+                    CompatDecision::Script => script += 1,
+                    CompatDecision::NativeSkipped => native_skipped += 1,
                 }
                 if scan.warn_bad_pkg {
                     warn += 1;
                 }
             }
             lines.push(format!(
-                "plugins scan: has-tui={} missing-tui={} skip-not-plugin={} warn={}",
-                has_tui, missing_tui, skip, warn
+                "plugins scan: has-tui={} script={} native-skipped={} missing-tui={} skip-not-plugin={} warn={}",
+                has_tui, script, native_skipped, missing_tui, skip, warn
             ));
             let (cfg_lines, counts) = configured_report(&paths.root);
             lines.extend(cfg_lines);
@@ -1954,16 +2079,28 @@ fn plugin_doctor_lines(paths: &Paths) -> Vec<String> {
                 "plugins configured: has-tui={} server-only={} not-found={}",
                 counts.0, counts.1, counts.2
             ));
-            for scan in &scans {
-                if matches!(
-                    scan.decision,
-                    CompatDecision::WouldStub | CompatDecision::WouldStubCheck
-                ) {
-                    lines.push(format!(
-                        "WARN plugin '{}' missing tui; remedy: run: opencode3 compat",
-                        scan.name
-                    ));
+            if !stub_allowed_for(installed_version(paths).as_ref(), false) {
+                // Upstream loader handles server-only dirs; no remedy needed.
+            } else {
+                for scan in &scans {
+                    if matches!(
+                        scan.decision,
+                        CompatDecision::WouldStub | CompatDecision::WouldStubCheck
+                    ) {
+                        lines.push(format!(
+                            "WARN plugin '{}' missing tui; remedy: run: opencode3 compat --stub",
+                            scan.name
+                        ));
+                    }
                 }
+            }
+            let log_failures = plugin_log_failures();
+            if !log_failures.is_empty() {
+                lines.push(format!(
+                    "WARN upstream plugin load failures in log: {} (latest: {})",
+                    log_failures.len(),
+                    log_failures.last().map(|s| s.as_str()).unwrap_or("")
+                ));
             }
         }
         Err(e) => lines.push(format!(
@@ -1987,15 +2124,20 @@ fn write_stub_new(stub_path: &Path, name: &str) -> std::io::Result<bool> {
 }
 
 fn do_compat(paths: &Paths, extra: &[String]) -> i32 {
-    let check_only = match extra.len() {
-        0 => false,
-        1 if extra[0] == "--check" => true,
-        _ => {
-            eprintln!("usage: opencode3 compat [--check]");
-            eprintln!("compat applies missing-tui stubs; compat --check reports only");
-            return 2;
+    let mut check_only = false;
+    let mut force_stub = false;
+    for arg in extra {
+        match arg.as_str() {
+            "--check" => check_only = true,
+            "--stub" => force_stub = true,
+            _ => {
+                eprintln!("usage: opencode3 compat [--check] [--stub]");
+                eprintln!("inventory + upstream validation; stubs only for older natives or with --stub");
+                return 2;
+            }
         }
-    };
+    }
+    let stub_allowed = stub_allowed_for(installed_version(paths).as_ref(), force_stub);
     let scans = match scan_plugins(&paths.plugins_dir, check_only) {
         Ok(s) => s,
         Err(e) => {
@@ -2029,8 +2171,59 @@ fn do_compat(paths: &Paths, extra: &[String]) -> i32 {
                 println!("compat {}: {}SKIP-NOT-PLUGIN", scan.name, warn_prefix);
             }
             CompatDecision::WouldStubCheck => {
+                if stub_allowed {
+                    println!(
+                        "compat {}: {}SERVER-ONLY tui.js missing (would stub; run without --check to apply)",
+                        scan.name, warn_prefix
+                    );
+                } else {
+                    println!(
+                        "compat {}: {}SERVER-ONLY tui.js missing (upstream handles; --stub forces legacy stub)",
+                        scan.name, warn_prefix
+                    );
+                }
+            }
+            CompatDecision::Script => {
+                let exe = paths.native_exe();
+                if exe.exists() {
+                    match Command::new(&exe).arg("plugin").arg("check").arg(&scan.path).output() {
+                        Ok(out) if out.status.success() => {
+                            println!(
+                                "compat {}: {}SCRIPT-OK {}",
+                                scan.name, warn_prefix, scan.carrier_detail
+                            );
+                        }
+                        Ok(out) => {
+                            let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            let first = detail.lines().next().unwrap_or("check failed");
+                            println!(
+                                "compat {}: {}SCRIPT-INVALID {}: {}",
+                                scan.name, warn_prefix, scan.carrier_detail, first
+                            );
+                        }
+                        Err(e) => {
+                            println!(
+                                "compat {}: {}SCRIPT {} (plugin check spawn failed: {})",
+                                scan.name, warn_prefix, scan.carrier_detail, e
+                            );
+                        }
+                    }
+                } else {
+                    println!(
+                        "compat {}: {}SCRIPT {} (native missing; unverified)",
+                        scan.name, warn_prefix, scan.carrier_detail
+                    );
+                }
+            }
+            CompatDecision::NativeSkipped => {
                 println!(
-                    "compat {}: {}WOULD-STUB tui.js missing",
+                    "compat {}: {}NATIVE-SKIPPED {}",
+                    scan.name, warn_prefix, scan.carrier_detail
+                );
+            }
+            CompatDecision::WouldStub if !stub_allowed => {
+                println!(
+                    "compat {}: {}SERVER-ONLY tui.js missing (upstream handles; --stub forces legacy stub)",
                     scan.name, warn_prefix
                 );
             }
@@ -2232,6 +2425,31 @@ mod tests {
         assert!(asset_filename("0.1.0-preview.5").ends_with(".tar.gz"));
         assert!(asset_filename("0.1.0").contains("0.1.0"));
         assert!(platform_triple().is_some());
+    }
+
+    #[test]
+    fn carrier_classification_rules() {
+        use CompatDecision::*;
+        assert_eq!(carrier_decision(Some("plugin.dll"), None, true, false, false, false), NativeSkipped);
+        assert_eq!(carrier_decision(None, Some("2.0"), true, false, false, false), Script);
+        assert_eq!(carrier_decision(None, Some("2.1"), false, false, false, false), Script);
+        assert_eq!(carrier_decision(None, Some("1.0"), true, true, false, false), HasTui);
+        assert_eq!(carrier_decision(None, Some("1.0"), true, false, false, true), WouldStubCheck);
+        assert_eq!(carrier_decision(None, None, false, false, false, false), SkipNotPlugin);
+    }
+
+    #[test]
+    fn toml_contract_and_gate_rules() {
+        assert_eq!(plugin_toml_contract("id = \"x\"\ncontract = \"2.0\"\n").as_deref(), Some("2.0"));
+        assert_eq!(plugin_toml_contract("# contract = \"9\"\nentry = \"init.js\"\n"), None);
+        let gate_check = |s: &str| parse_version_str(s);
+        assert!(!stub_allowed_for(gate_check("0.1.0-preview.6").as_ref(), false));
+        assert!(!stub_allowed_for(gate_check("0.2.0").as_ref(), false));
+        assert!(stub_allowed_for(gate_check("0.1.0-preview.5").as_ref(), false));
+        assert!(stub_allowed_for(None, false));
+        assert!(stub_allowed_for(gate_check("0.2.0").as_ref(), true));
+        assert!(log_line_is_plugin_failure("level=WARN message=\"failed to load plugin\""));
+        assert!(!log_line_is_plugin_failure("level=INFO watcher started"));
     }
 
     #[test]

@@ -65,16 +65,28 @@ The client and its bundled sibling server always move together — never split o
 
 ## Plugin compat layer
 
-The native client loads TUI plugins differently from the server. `compat` inventories the global plugins directory and your configured npm plugins, and can generate inert TUI stubs for directory plugins that have no TUI entry:
+The compat layer mirrors how the upstream client itself loads plugins (carrier model from `anomalyco/opencode` `packages/cli-rs/docs/plugins.md`), validates what it can with upstream's own checker, and only writes files where upstream still needs help.
 
 ```sh
-opencode3 compat --check   # report only, zero writes
-opencode3 compat           # write stubs (idempotent; never overwrites an existing tui.*)
+opencode3 compat --check   # inventory + validation report, zero writes
+opencode3 compat           # same report; writes only on older natives (see below)
+opencode3 compat --stub    # force legacy missing-TUI stub generation
 ```
 
-Per-directory lines: `HAS-TUI`, `STUBBED <path>`, `WOULD-STUB`, `SKIP-NOT-PLUGIN`, `WARN bad-package-json …`. Configured npm plugins are classified `CONFIGURED-HAS-TUI` / `CONFIGURED-SERVER-ONLY` / `CONFIGURED-NOT-FOUND` (server-only packages are intentionally not shimmed). `doctor` prints the same inventory and names the remedy for any missing TUI.
+| Line | Meaning |
+| --- | --- |
+| `HAS-TUI <source>` | Directory plugin with a TUI entry (or `./tui` export). Upstream's JS-host compat layer runs it natively; wrapper does nothing. |
+| `SCRIPT-OK / SCRIPT-INVALID` | `plugin.toml` contract 2.x script plugin, validated by running `opencode-native plugin check <dir>` (upstream's own compile/type check). Invalid lines quote upstream's first error line. |
+| `NATIVE-SKIPPED` | Directory ships `plugin.so/.dylib/.dll`. Upstream does not load native libraries; reported, never stubbed. |
+| `SERVER-ONLY` | Plugin-like directory with no TUI entry. On natives ≥ `0.1.0-preview.6` the upstream loader handles these cleanly (verified experimentally), so nothing is written. On older natives `compat` still generates the inert stub as before; `--stub` forces that legacy behavior on any version. |
+| `SKIP-NOT-PLUGIN` | Hidden entries, `node_modules`, layouts with no plugin markers. |
+| `CONFIGURED-*` | Plugins listed in `opencode.jsonc` / `cli.json`, classified from the installed package cache: `HAS-TUI`, `SERVER-ONLY`, or `NOT-FOUND`. |
 
-> Reload caution: applying writes reloads both hosts. Run `compat` (apply) in a coordinated window with your TUI exited. Rollback: delete the generated `tui.js` stubs.
+Rules that never change: an existing `tui.*` is never overwritten; unknown compat arguments exit `2` with zero writes; `maintain` never applies compat (writes reload both hosts, so it stays an explicit operator action); project `.opencode/plugins` directories are never written (that would flip upstream approval hashes) — the scan covers the global plugins directory only.
+
+`doctor` prints the same carrier counts and additionally scans the tail of upstream's log (`<data>/opencode/log`) for `failed to load plugin` lines, warning with count and latest line when present.
+
+> Reload caution: `compat --stub` writes reload both hosts. Run it in a coordinated window with your TUI exited. Rollback: delete the generated `tui.js` stubs.
 
 ## Bun / OPENCODE_BUN
 

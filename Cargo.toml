@@ -1,6 +1,6 @@
 [package]
 name = "opencode3-wrapper"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Native launcher and self-updater for the OpenCode native client (cli-rs), with a plugin TUI compat layer"
 license = "MIT"
