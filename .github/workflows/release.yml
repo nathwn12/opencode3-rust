@@ -63,6 +63,7 @@ jobs:
           cd assets
           sha256sum opencode3-* > SHA256SUMS
           cat SHA256SUMS
+      - uses: actions/checkout@v4
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
