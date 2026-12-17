@@ -1,0 +1,2420 @@
+use anyhow::{anyhow, bail, Context, Result};
+use chrono::Local;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const RELEASES_API: &str = "https://api.github.com/repos/anomalyco/opencode/releases?per_page=100";
+fn home_dir() -> PathBuf {
+    for key in ["HOME", "USERPROFILE"] {
+        if let Some(v) = env::var_os(key) {
+            if !v.is_empty() {
+                return PathBuf::from(v);
+            }
+        }
+    }
+    PathBuf::from(".")
+}
+
+fn default_root() -> PathBuf {
+    home_dir().join(".config").join("opencode")
+}
+
+fn default_bin_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let scoop_bin = env::var_os("SCOOP")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("scoop"))
+            .join("persist")
+            .join("bun")
+            .join("bin");
+        if scoop_bin.exists() {
+            return scoop_bin;
+        }
+    }
+    home_dir().join(".local").join("bin")
+}
+
+fn exe_name(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{}.exe", base)
+    } else {
+        base.to_string()
+    }
+}
+
+#[derive(Clone)]
+struct Paths {
+    root: PathBuf,
+    plugins_dir: PathBuf,
+    install_dir: PathBuf,
+    state_dir: PathBuf,
+    backups_dir: PathBuf,
+    bin_dir: PathBuf,
+}
+
+impl Paths {
+    fn from_env() -> Self {
+        let root = env_or("OPENCODE3_ROOT", default_root());
+        let install_dir = env_or("OPENCODE3_INSTALL_DIR", root.join("tools").join("opencode-native"));
+        let state_dir = env_or(
+            "OPENCODE3_STATE_DIR",
+            root.join("tools").join("opencode3-wrapper").join("state"),
+        );
+        let backups_dir = env_or(
+            "OPENCODE3_BACKUPS_DIR",
+            root.join("tools").join("opencode-native-backups"),
+        );
+        let bin_dir = env_or("OPENCODE3_BIN_DIR", default_bin_dir());
+        let plugins_dir = env_or("OPENCODE3_PLUGINS_DIR", root.join("plugins"));
+        Paths {
+            root,
+            plugins_dir,
+            install_dir,
+            state_dir,
+            backups_dir,
+            bin_dir,
+        }
+    }
+    fn native_exe(&self) -> PathBuf {
+        self.install_dir.join(exe_name("opencode-native"))
+    }
+    fn bundled_exe(&self) -> PathBuf {
+        self.install_dir.join(exe_name("opencode"))
+    }
+    fn bundled_version_file(&self) -> PathBuf {
+        self.install_dir.join("opencode.version")
+    }
+    fn last_check_file(&self) -> PathBuf {
+        self.state_dir.join("last-check.json")
+    }
+    fn lock_file(&self) -> PathBuf {
+        self.state_dir.join("maintain.lock")
+    }
+    fn log_file(&self) -> PathBuf {
+        self.state_dir.join("wrapper.log")
+    }
+    fn baseline_file(&self) -> PathBuf {
+        self.state_dir.join("originals-baseline.json")
+    }
+    fn original_exe(&self) -> PathBuf {
+        self.bin_dir.join(exe_name("opencode"))
+    }
+    fn original2_exe(&self) -> PathBuf {
+        self.bin_dir.join(exe_name("opencode2"))
+    }
+    fn shim_exe(&self) -> PathBuf {
+        self.bin_dir.join(exe_name("opencode3"))
+    }
+    fn shim_cmd(&self) -> PathBuf {
+        self.bin_dir.join("opencode3.cmd")
+    }
+}
+
+fn env_or(key: &str, default: PathBuf) -> PathBuf {
+    match env::var_os(key) {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => default,
+    }
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_rfc3339() -> String {
+    Local::now().to_rfc3339()
+}
+
+fn now_stamp() -> String {
+    Local::now().format("%Y%m%d-%H%M%S").to_string()
+}
+
+fn ensure_state(paths: &Paths) -> Result<()> {
+    fs::create_dir_all(&paths.state_dir)
+        .with_context(|| format!("create state dir {}", paths.state_dir.display()))?;
+    Ok(())
+}
+
+fn rotate_log_if_needed(paths: &Paths) {
+    let log = paths.log_file();
+    if let Ok(meta) = fs::metadata(&log) {
+        if meta.len() > 2_000_000 {
+            let old = paths.state_dir.join("wrapper.log.old");
+            let _ = fs::remove_file(&old);
+            let _ = fs::rename(&log, &old);
+        }
+    }
+}
+
+fn log_file_only(paths: &Paths, msg: &str) {
+    if ensure_state(paths).is_err() {
+        return;
+    }
+    rotate_log_if_needed(paths);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(paths.log_file()) {
+        let _ = writeln!(f, "[{}] {}", now_rfc3339(), msg);
+    }
+}
+
+fn log_line(paths: &Paths, msg: &str) {
+    println!("{}", msg);
+    log_file_only(paths, msg);
+}
+
+fn parse_version_from_output(text: &str) -> Option<semver::Version> {
+    for token in text.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == ';');
+        if let Some(rest) = trimmed.strip_prefix('v') {
+            if let Ok(v) = semver::Version::parse(rest) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn parse_version_str(text: &str) -> Option<semver::Version> {
+    let t = text.trim().trim_start_matches('v');
+    semver::Version::parse(t).ok()
+}
+
+fn select_latest(tags: &[String]) -> Option<(String, semver::Version)> {
+    let mut best: Option<(String, semver::Version)> = None;
+    for tag in tags {
+        let Some(ver_str) = tag.strip_prefix("cli-rs-v") else {
+            continue;
+        };
+        let Ok(ver) = semver::Version::parse(ver_str) else {
+            continue;
+        };
+        let replace = match &best {
+            None => true,
+            Some((_, cur)) => ver > *cur,
+        };
+        if replace {
+            best = Some((ver_str.to_string(), ver));
+        }
+    }
+    best
+}
+
+fn platform_triple() -> Option<&'static str> {
+    if cfg!(target_os = "windows") && cfg!(target_arch = "x86_64") {
+        Some("x86_64-pc-windows-msvc")
+    } else if cfg!(target_os = "windows") && cfg!(target_arch = "aarch64") {
+        Some("aarch64-pc-windows-msvc")
+    } else if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
+        Some("x86_64-unknown-linux-gnu")
+    } else if cfg!(target_os = "linux") && cfg!(target_arch = "aarch64") {
+        Some("aarch64-unknown-linux-gnu")
+    } else if cfg!(target_os = "macos") && cfg!(target_arch = "x86_64") {
+        Some("x86_64-apple-darwin")
+    } else if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
+        Some("aarch64-apple-darwin")
+    } else {
+        None
+    }
+}
+
+fn asset_filename(version: &str) -> String {
+    match platform_triple() {
+        Some(triple) => format!("opencode-native-{}-{}.tar.gz", version, triple),
+        None => format!("opencode-native-{}-unknown.tar.gz", version),
+    }
+}
+
+fn pick_asset_name(names: &[String], version: &str) -> Option<String> {
+    let exact = asset_filename(version);
+    if names.iter().any(|n| n == &exact) {
+        return Some(exact);
+    }
+    let os_token = if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        return None;
+    };
+    let arch_token = if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        return None;
+    };
+    names
+        .iter()
+        .find(|n| {
+            n.contains(&format!("-{}", version))
+                && n.contains(os_token)
+                && n.contains(arch_token)
+                && n.ends_with(".tar.gz")
+        })
+        .cloned()
+}
+
+fn is_stale(last_unix: Option<i64>, now: i64) -> bool {
+    match last_unix {
+        None => true,
+        Some(last) => now - last >= 20 * 60 * 60,
+    }
+}
+
+fn hash_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[cfg(test)]
+fn hash_hex_bytes(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    format!("{:x}", hasher.finalize())
+}
+
+fn http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(30))
+        .timeout_read(Duration::from_secs(180))
+        .timeout_write(Duration::from_secs(60))
+        .build()
+}
+
+fn http_get_string(url: &str) -> Result<String> {
+    let resp = http_agent()
+        .get(url)
+        .set("User-Agent", "opencode3-wrapper")
+        .call()
+        .with_context(|| format!("GET {}", url))?;
+    let text = resp.into_string().with_context(|| format!("read body {}", url))?;
+    Ok(text)
+}
+
+fn http_download(url: &str, dest: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let resp = http_agent()
+        .get(url)
+        .set("User-Agent", "opencode3-wrapper")
+        .call()
+        .with_context(|| format!("GET {}", url))?;
+    let mut reader = resp.into_reader();
+    let mut file = File::create(dest).with_context(|| format!("create {}", dest.display()))?;
+    std::io::copy(&mut reader, &mut file).with_context(|| format!("download {}", url))?;
+    file.sync_all().ok();
+    Ok(())
+}
+
+#[derive(Clone)]
+struct ReleaseInfo {
+    version_str: String,
+    version: semver::Version,
+    asset_name: String,
+    asset_url: String,
+    asset_digest: Option<String>,
+    sha_url: Option<String>,
+}
+
+fn fetch_latest() -> Result<ReleaseInfo> {
+    let body = http_get_string(RELEASES_API)?;
+    let value: Value = serde_json::from_str(&body).context("parse releases json")?;
+    let arr = value.as_array().context("releases json is not an array")?;
+    let mut tags: Vec<String> = Vec::new();
+    for item in arr {
+        if let Some(tag) = item.get("tag_name").and_then(|v| v.as_str()) {
+            tags.push(tag.to_string());
+        }
+    }
+    let (version_str, version) =
+        select_latest(&tags).ok_or_else(|| anyhow!("no cli-rs-v release in API response"))?;
+    let wanted_tag = format!("cli-rs-v{}", version_str);
+    let release = arr
+        .iter()
+        .find(|item| item.get("tag_name").and_then(|v| v.as_str()) == Some(wanted_tag.as_str()))
+        .ok_or_else(|| anyhow!("release object for {} not found", wanted_tag))?;
+    let assets = release
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let wanted = asset_filename(&version_str);
+    let available: Vec<String> = assets
+        .iter()
+        .filter_map(|a| a.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .collect();
+    let asset_name = pick_asset_name(&available, &version_str).ok_or_else(|| {
+        anyhow!(
+            "no asset for this platform in release (wanted {}); available: {}",
+            wanted,
+            available.join(", ")
+        )
+    })?;
+    let asset = assets
+        .iter()
+        .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(asset_name.as_str()))
+        .ok_or_else(|| anyhow!("asset {} not found in release", asset_name))?;
+    let asset_url = asset
+        .get("browser_download_url")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("asset {} has no browser_download_url", asset_name))?
+        .to_string();
+    let asset_digest = asset
+        .get("digest")
+        .and_then(|v| v.as_str())
+        .map(|d| {
+            d.strip_prefix("sha256:")
+                .or_else(|| d.strip_prefix("SHA256:"))
+                .unwrap_or(d)
+                .to_lowercase()
+        });
+    let sha_url = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(|v| v.as_str())
+                .map(|n| n.eq_ignore_ascii_case("SHA256SUMS") || n.to_ascii_uppercase().contains("SHA256SUMS"))
+                .unwrap_or(false)
+        })
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    Ok(ReleaseInfo {
+        version_str,
+        version,
+        asset_name,
+        asset_url,
+        asset_digest,
+        sha_url,
+    })
+}
+
+fn verify_sha256(
+    path: &Path,
+    asset_name: &str,
+    digest: &Option<String>,
+    sums_content: &Option<String>,
+) -> Result<String> {
+    let actual = hash_file(path)?;
+    let mut checked_any = false;
+    if let Some(expected) = digest {
+        if actual.eq_ignore_ascii_case(expected.trim()) {
+            checked_any = true;
+        } else {
+            bail!(
+                "sha256 mismatch for {}: api digest {} != file {}",
+                asset_name,
+                expected,
+                actual
+            );
+        }
+    }
+    if let Some(sums) = sums_content {
+        let mut found: Option<String> = None;
+        for line in sums.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 && parts[1].trim_start_matches('*') == asset_name {
+                found = Some(parts[0].trim().to_string());
+            }
+        }
+        match found {
+            Some(expected) => {
+                if actual.eq_ignore_ascii_case(&expected) {
+                    checked_any = true;
+                } else {
+                    bail!(
+                        "sha256 mismatch for {}: SHA256SUMS {} != file {}",
+                        asset_name,
+                        expected,
+                        actual
+                    );
+                }
+            }
+            None => bail!("SHA256SUMS has no line for {}", asset_name),
+        }
+    }
+    if !checked_any {
+        bail!("no hash evidence to verify {}", asset_name);
+    }
+    Ok(actual)
+}
+
+fn unpack_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
+    fs::create_dir_all(dest)?;
+    let file = File::open(archive).with_context(|| format!("open {}", archive.display()))?;
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut tar_archive = tar::Archive::new(decoder);
+    tar_archive
+        .unpack(dest)
+        .with_context(|| format!("unpack {} to {}", archive.display(), dest.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fn chmod_walk(dir: &Path) {
+            let entries = match fs::read_dir(dir) {
+                Ok(rd) => rd,
+                Err(_) => return,
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    chmod_walk(&path);
+                } else if matches!(
+                    path.file_name().and_then(|n| n.to_str()),
+                    Some("opencode-native") | Some("opencode")
+                ) {
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+        chmod_walk(dest);
+    }
+    Ok(())
+}
+
+fn find_native_exe(root: &Path) -> Option<PathBuf> {
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().and_then(|n| n.to_str()).map(|s| s == "opencode-native" || s == "opencode-native.exe").unwrap_or(false) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn copy_dir_contents(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_contents(&from, &to)?;
+        } else {
+            fs::copy(&from, &to)
+                .with_context(|| format!("copy {} to {}", from.display(), to.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn run_version(exe: &Path) -> Option<(semver::Version, String)> {
+    let output = Command::new(exe).arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).to_string()
+        + &String::from_utf8_lossy(&output.stderr);
+    let version = parse_version_from_output(&text)?;
+    Some((version, text.trim().to_string()))
+}
+
+fn installed_version(paths: &Paths) -> Option<semver::Version> {
+    let exe = paths.native_exe();
+    if exe.exists() {
+        if let Some((v, _)) = run_version(&exe) {
+            return Some(v);
+        }
+        if let Ok(text) = fs::read_to_string(paths.bundled_version_file()) {
+            return parse_version_str(&text);
+        }
+        None
+    } else {
+        None
+    }
+}
+
+fn native_runnable(paths: &Paths) -> bool {
+    let exe = paths.native_exe();
+    exe.exists() && run_version(&exe).is_some()
+}
+
+#[cfg(windows)]
+fn native_running() -> bool {
+    let output = Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq opencode-native.exe", "/NH"])
+        .output();
+    let Ok(output) = output else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout).to_lowercase();
+    for line in text.lines() {
+        if !line.contains("opencode-native.exe") {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() >= 2 {
+            if tokens[1].parse::<i64>().is_ok() {
+                return true;
+            }
+        }
+        if line.split_whitespace().any(|t| t.parse::<i64>().is_ok()) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn native_running() -> bool {
+    // Linux truncates comm to 15 chars ("opencode-nativ"); try both names.
+    for pat in ["opencode-native", "opencode-nativ"] {
+        if let Ok(out) = Command::new("pgrep").args(["-x", pat]).output() {
+            if out.status.success() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn read_last_check(paths: &Paths) -> Option<i64> {
+    let text = fs::read_to_string(paths.last_check_file()).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    value.get("unix").and_then(|v| v.as_i64())
+}
+
+fn stamp_last_check(paths: &Paths) -> Result<()> {
+    ensure_state(paths)?;
+    let obj = json!({
+        "unix": now_unix(),
+        "checkedAt": now_rfc3339()
+    });
+    fs::write(paths.last_check_file(), serde_json::to_string_pretty(&obj)?)
+        .with_context(|| format!("write {}", paths.last_check_file().display()))?;
+    Ok(())
+}
+
+fn originals_lines(paths: &Paths, create_baseline: bool) -> Vec<String> {
+    let baseline_path = paths.baseline_file();
+    let mut lines: Vec<String> = Vec::new();
+    let exe1 = paths.original_exe();
+    let exe2 = paths.original2_exe();
+    let hash1 = if exe1.exists() {
+        match hash_file(&exe1) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                lines.push(format!("WARN originals hash failed for {}: {}", exe1.display(), e));
+                None
+            }
+        }
+    } else {
+        lines.push(format!("WARN original missing: {}", exe1.display()));
+        None
+    };
+    let hash2 = if exe2.exists() {
+        match hash_file(&exe2) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                lines.push(format!("WARN originals hash failed for {}: {}", exe2.display(), e));
+                None
+            }
+        }
+    } else {
+        lines.push(format!("WARN original missing: {}", exe2.display()));
+        None
+    };
+    if !baseline_path.exists() {
+        if create_baseline {
+            if let (Some(h1), Some(h2)) = (&hash1, &hash2) {
+                if ensure_state(paths).is_ok() {
+                    let obj = json!({
+                        "opencodeHash": h1,
+                        "opencode2Hash": h2,
+                        "recordedAt": now_rfc3339()
+                    });
+                    match fs::write(&baseline_path, serde_json::to_string_pretty(&obj).unwrap_or_default()) {
+                        Ok(()) => lines.push(format!(
+                            "WARN originals baseline created at {}",
+                            baseline_path.display()
+                        )),
+                        Err(e) => lines.push(format!("WARN originals baseline write failed: {}", e)),
+                    }
+                }
+            }
+        } else {
+            lines.push(format!(
+                "WARN originals baseline missing: {}",
+                baseline_path.display()
+            ));
+        }
+        return lines;
+    }
+    let text = match fs::read_to_string(&baseline_path) {
+        Ok(t) => t,
+        Err(e) => {
+            lines.push(format!("WARN originals baseline unreadable: {}", e));
+            return lines;
+        }
+    };
+    let value: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            lines.push(format!("WARN originals baseline invalid json: {}", e));
+            return lines;
+        }
+    };
+    let base1 = value.get("opencodeHash").and_then(|v| v.as_str()).unwrap_or("");
+    let base2 = value.get("opencode2Hash").and_then(|v| v.as_str()).unwrap_or("");
+    match (&hash1, &hash2) {
+        (Some(h1), Some(h2)) => {
+            if h1.eq_ignore_ascii_case(base1) && h2.eq_ignore_ascii_case(base2) {
+                lines.push(format!(
+                    "PASS originals match baseline opencode={} opencode2={}",
+                    h1, h2
+                ));
+            } else {
+                lines.push(format!(
+                    "WARN originals mismatch vs baseline opencode={} (baseline {}) opencode2={} (baseline {})",
+                    h1, base1, h2, base2
+                ));
+            }
+        }
+        _ => lines.push("WARN originals check incomplete (see above)".to_string()),
+    }
+    lines
+}
+
+fn shim_lines(paths: &Paths) -> Vec<String> {
+    let mut lines = Vec::new();
+    if paths.shim_exe().exists() {
+        lines.push(format!("PASS shim exe present: {}", paths.shim_exe().display()));
+    } else {
+        lines.push(format!(
+            "WARN shim exe absent (pre-cutover expected): {}",
+            paths.shim_exe().display()
+        ));
+    }
+    if paths.shim_cmd().exists() {
+        lines.push(format!(
+            "WARN legacy shim present: {}",
+            paths.shim_cmd().display()
+        ));
+    } else {
+        lines.push(format!(
+            "PASS legacy shim .cmd absent: {}",
+            paths.shim_cmd().display()
+        ));
+    }
+    lines
+}
+
+fn is_timestamp_prefixed(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() < 15 {
+        return false;
+    }
+    bytes[..8].iter().all(|b| b.is_ascii_digit())
+        && bytes[8] == b'-'
+        && bytes[9..15].iter().all(|b| b.is_ascii_digit())
+}
+
+fn prune_backups(paths: &Paths) {
+    let backups = &paths.backups_dir;
+    if !backups.exists() {
+        return;
+    }
+    let Ok(canonical_root) = fs::canonicalize(backups) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(backups) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if is_timestamp_prefixed(&name) {
+            dirs.push(path);
+        }
+    }
+    dirs.sort_by(|a, b| {
+        let an = a.file_name().unwrap_or_default();
+        let bn = b.file_name().unwrap_or_default();
+        bn.cmp(an)
+    });
+    for victim in dirs.iter().skip(2) {
+        let Ok(canonical_victim) = fs::canonicalize(victim) else {
+            continue;
+        };
+        if canonical_victim.parent() != Some(canonical_root.as_path()) {
+            continue;
+        }
+        let name_now = victim
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !is_timestamp_prefixed(&name_now) {
+            continue;
+        }
+        if fs::remove_dir_all(&canonical_victim).is_ok() {
+            println!("pruned backup {}", canonical_victim.display());
+        }
+    }
+}
+
+fn staging_dir_name() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    format!(
+        "staging-{}-{}-{}",
+        std::process::id(),
+        now_unix(),
+        nanos % 1_000_000
+    )
+}
+
+fn clean_dir(path: &Path) {
+    if path.exists() {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+fn acquire_lock(paths: &Paths) -> Result<bool> {
+    ensure_state(paths)?;
+    let lock_path = paths.lock_file();
+    for attempt in 0..2 {
+        match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{} {}", std::process::id(), now_unix());
+                return Ok(true);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if attempt == 1 {
+                    return Ok(false);
+                }
+                let mut stale = false;
+                if let Ok(meta) = fs::metadata(&lock_path) {
+                    if let Ok(modified) = meta.modified() {
+                        if modified.elapsed().map(|d| d.as_secs() > 2 * 60 * 60).unwrap_or(false) {
+                            stale = true;
+                        }
+                    }
+                }
+                if let Ok(text) = fs::read_to_string(&lock_path) {
+                    let parts: Vec<&str> = text.split_whitespace().collect();
+                    if parts.len() >= 2 {
+                        if let Ok(secs) = parts[1].parse::<i64>() {
+                            if now_unix() - secs > 2 * 60 * 60 {
+                                stale = true;
+                            }
+                        }
+                    }
+                }
+                if stale {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                return Ok(false);
+            }
+            Err(e) => return Err(e).context("acquire maintain lock"),
+        }
+    }
+    Ok(false)
+}
+
+fn release_lock(paths: &Paths) {
+    let _ = fs::remove_file(paths.lock_file());
+}
+
+fn download_and_verify(rel: &ReleaseInfo, staging_base: &Path) -> Result<String> {
+    let asset_path = staging_base.join(&rel.asset_name);
+    let sums_content: Option<String> = match &rel.sha_url {
+        Some(url) => Some(http_get_string(url).context("download SHA256SUMS")?),
+        None => None,
+    };
+    http_download(&rel.asset_url, &asset_path)
+        .with_context(|| format!("download {}", rel.asset_url))?;
+    let hash = verify_sha256(&asset_path, &rel.asset_name, &rel.asset_digest, &sums_content)?;
+    Ok(hash)
+}
+
+fn maintain_inner(paths: &Paths) -> i32 {
+    for line in originals_lines(paths, true) {
+        log_line(paths, &line);
+    }
+    let installed = installed_version(paths);
+    let runnable = native_runnable(paths);
+    let installed_label = installed
+        .as_ref()
+        .map(|v| format!("v{}", v))
+        .unwrap_or_else(|| "none".to_string());
+    let rel = match fetch_latest() {
+        Ok(r) => r,
+        Err(e) => {
+            log_line(paths, &format!("ERROR maintain fetch latest failed: {}", e));
+            return 1;
+        }
+    };
+    log_line(
+        paths,
+        &format!(
+            "maintain installed={} latest=v{} runnable={}",
+            installed_label, rel.version_str, runnable
+        ),
+    );
+    if runnable {
+        if let Some(inst) = &installed {
+            if *inst == rel.version {
+                log_line(paths, "UP-TO-DATE");
+                if let Err(e) = stamp_last_check(paths) {
+                    log_line(paths, &format!("WARN stamp last-check failed: {}", e));
+                }
+                return 0;
+            }
+        }
+    }
+    if native_running() {
+        log_line(paths, "DEFERRED opencode-native process running");
+        return 0;
+    }
+    for line in shim_lines(paths) {
+        if line.starts_with("WARN") {
+            log_line(paths, &format!("{} (maintain never writes the bin dir; use install-shim)", line));
+        }
+    }
+    let staging_base = paths.state_dir.join(staging_dir_name());
+    if let Err(e) = fs::create_dir_all(&staging_base) {
+        log_line(paths, &format!("ERROR create staging failed: {}", e));
+        return 1;
+    }
+    let asset_path = staging_base.join(&rel.asset_name);
+    let hash = match download_and_verify(&rel, &staging_base) {
+        Ok(h) => h,
+        Err(e) => {
+            log_line(paths, &format!("ERROR download/verify failed: {}", e));
+            clean_dir(&staging_base);
+            return 1;
+        }
+    };
+    let _ = asset_path;
+    log_line(paths, &format!("verified sha256={} asset={}", hash, rel.asset_name));
+    let unpack_dir = staging_base.join("unpacked");
+    if let Err(e) = unpack_tar_gz(&staging_base.join(&rel.asset_name), &unpack_dir) {
+        log_line(paths, &format!("ERROR unpack failed: {}", e));
+        clean_dir(&staging_base);
+        return 1;
+    }
+    let staged_exe = match find_native_exe(&unpack_dir) {
+        Some(p) => p,
+        None => {
+            log_line(paths, "ERROR staged opencode-native.exe not found after unpack");
+            clean_dir(&staging_base);
+            return 1;
+        }
+    };
+    match run_version(&staged_exe) {
+        Some((v, _)) if v == rel.version => {}
+        Some((v, _)) => {
+            log_line(
+                paths,
+                &format!("ERROR staged --version v{} != latest v{}", v, rel.version_str),
+            );
+            clean_dir(&staging_base);
+            return 1;
+        }
+        None => {
+            log_line(paths, "ERROR staged --version failed");
+            clean_dir(&staging_base);
+            return 1;
+        }
+    }
+    let swap_source: PathBuf = {
+        let parent = staged_exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| unpack_dir.clone());
+        if parent == unpack_dir {
+            unpack_dir.clone()
+        } else {
+            let normalized = staging_base.join("normalized");
+            if let Err(e) = copy_dir_contents(&parent, &normalized) {
+                log_line(paths, &format!("ERROR normalize staged install failed: {}", e));
+                clean_dir(&staging_base);
+                return 1;
+            }
+            normalized
+        }
+    };
+    let mut backup_path: Option<PathBuf> = None;
+    if paths.install_dir.exists() {
+        if let Err(e) = fs::create_dir_all(&paths.backups_dir) {
+            log_line(paths, &format!("ERROR create backups dir failed: {}", e));
+            clean_dir(&staging_base);
+            return 1;
+        }
+        let mut candidate = paths
+            .backups_dir
+            .join(format!("{}-v{}", now_stamp(), installed_label.trim_start_matches('v')));
+        if candidate.exists() {
+            candidate = paths.backups_dir.join(format!(
+                "{}-v{}-{}",
+                now_stamp(),
+                installed_label.trim_start_matches('v'),
+                std::process::id()
+            ));
+        }
+        if let Err(e) = fs::rename(&paths.install_dir, &candidate) {
+            log_line(paths, &format!("ERROR backup rename failed: {}", e));
+            clean_dir(&staging_base);
+            return 1;
+        }
+        backup_path = Some(candidate);
+    }
+    if let Err(e) = fs::rename(&swap_source, &paths.install_dir) {
+        log_line(paths, &format!("ERROR install rename failed: {}", e));
+        let mut rolled = false;
+        if let Some(backup) = &backup_path {
+            if fs::rename(backup, &paths.install_dir).is_ok() {
+                rolled = true;
+            }
+        }
+        log_line(
+            paths,
+            &format!("rollback after install rename failure: {}", rolled),
+        );
+        clean_dir(&staging_base);
+        return 1;
+    }
+    match run_version(&paths.native_exe()) {
+        Some((v, _)) if v == rel.version => {}
+        other => {
+            log_line(
+                paths,
+                &format!("ERROR post-swap --version check failed: {:?}", other.map(|(v, _)| v)),
+            );
+            let failed_dir = staging_base.join("failed-install");
+            let _ = fs::rename(&paths.install_dir, &failed_dir);
+            let mut rolled = false;
+            if let Some(backup) = &backup_path {
+                if fs::rename(backup, &paths.install_dir).is_ok() {
+                    rolled = true;
+                }
+            }
+            log_line(paths, &format!("rollback after post-swap failure: {}", rolled));
+            clean_dir(&staging_base);
+            return 1;
+        }
+    }
+    prune_backups(paths);
+    if let Err(e) = stamp_last_check(paths) {
+        log_line(paths, &format!("WARN stamp last-check failed: {}", e));
+    }
+    clean_dir(&staging_base);
+    log_line(
+        paths,
+        &format!("UPDATED {} -> v{}", installed_label, rel.version_str),
+    );
+    0
+}
+
+fn do_maintain(paths: &Paths) -> i32 {
+    if let Err(e) = ensure_state(paths) {
+        eprintln!("ERROR {}", e);
+        return 1;
+    }
+    match acquire_lock(paths) {
+        Ok(true) => {
+            let code = maintain_inner(paths);
+            release_lock(paths);
+            code
+        }
+        Ok(false) => {
+            log_line(paths, "DEFERRED maintain.lock held by another run");
+            0
+        }
+        Err(e) => {
+            log_line(paths, &format!("ERROR maintain lock failed: {}", e));
+            1
+        }
+    }
+}
+
+fn do_check(paths: &Paths) -> i32 {
+    if let Err(e) = ensure_state(paths) {
+        eprintln!("ERROR {}", e);
+        return 1;
+    }
+    println!("install_dir: {}", paths.install_dir.display());
+    println!("state_dir: {}", paths.state_dir.display());
+    println!("backups_dir: {}", paths.backups_dir.display());
+    println!("bin_dir: {}", paths.bin_dir.display());
+    let installed = installed_version(paths);
+    let runnable = native_runnable(paths);
+    match &installed {
+        Some(v) => println!("installed: v{} runnable={}", v, runnable),
+        None => println!("installed: none runnable={}", runnable),
+    }
+    if paths.bundled_exe().exists() {
+        println!("PASS bundled sibling present: {}", paths.bundled_exe().display());
+    } else {
+        println!("FAIL bundled sibling missing: {}", paths.bundled_exe().display());
+    }
+    match fs::read_to_string(paths.bundled_version_file()) {
+        Ok(t) => println!("bundled opencode.version: {}", t.trim()),
+        Err(_) => println!("FAIL bundled opencode.version missing: {}", paths.bundled_version_file().display()),
+    }
+    for line in bun_lines() {
+        println!("{}", line);
+    }
+    for line in shim_lines(paths) {
+        println!("{}", line);
+    }
+    for line in originals_lines(paths, true) {
+        log_line(paths, &line);
+    }
+    match fetch_latest() {
+        Ok(rel) => {
+            println!("latest: v{} asset={}", rel.version_str, rel.asset_name);
+            let state = match (&installed, runnable) {
+                (Some(v), true) if *v == rel.version => "UP-TO-DATE",
+                (Some(_), _) => "UPDATE AVAILABLE",
+                (None, _) => "NOT INSTALLED",
+            };
+            println!("status: {}", state);
+            if let Err(e) = stamp_last_check(paths) {
+                println!("WARN stamp last-check failed: {}", e);
+                return 1;
+            }
+            log_line(
+                paths,
+                &format!(
+                    "check installed={} latest=v{} status={}",
+                    installed
+                        .as_ref()
+                        .map(|v| format!("v{}", v))
+                        .unwrap_or_else(|| "none".to_string()),
+                    rel.version_str,
+                    state
+                ),
+            );
+            0
+        }
+        Err(e) => {
+            println!("FAIL fetch latest failed: {}", e);
+            log_line(paths, &format!("ERROR check fetch latest failed: {}", e));
+            1
+        }
+    }
+}
+
+fn do_doctor(paths: &Paths) -> i32 {
+    let _ = ensure_state(paths);
+    let _ = OpenOptions::new().create(true).append(true).open(paths.log_file());
+    let mut fails: i32 = 0;
+    println!("install_dir: {}", paths.install_dir.display());
+    println!("state_dir: {}", paths.state_dir.display());
+    println!("backups_dir: {}", paths.backups_dir.display());
+    println!("bin_dir: {}", paths.bin_dir.display());
+    println!("log_file: {}", paths.log_file().display());
+    println!("baseline_file: {}", paths.baseline_file().display());
+    println!("last_check_file: {}", paths.last_check_file().display());
+    if paths.install_dir.exists() {
+        println!("PASS install dir exists");
+    } else {
+        println!("FAIL install dir missing: {}", paths.install_dir.display());
+        fails += 1;
+    }
+    let exe = paths.native_exe();
+    if exe.exists() {
+        println!("PASS native exe present: {}", exe.display());
+        match run_version(&exe) {
+            Some((v, raw)) => println!("PASS native --version exit0: v{} ({})", v, raw.replace('\n', " ")),
+            None => {
+                println!("FAIL native --version failed or unparseable");
+                fails += 1;
+            }
+        }
+    } else {
+        println!("FAIL native exe missing: {}", exe.display());
+        fails += 1;
+    }
+    if paths.bundled_exe().exists() {
+        println!("PASS bundled sibling opencode.exe present: {}", paths.bundled_exe().display());
+    } else {
+        println!("FAIL bundled sibling opencode.exe missing: {}", paths.bundled_exe().display());
+        fails += 1;
+    }
+    match fs::read_to_string(paths.bundled_version_file()) {
+        Ok(t) => println!("PASS bundled opencode.version present: {}", t.trim()),
+        Err(_) => {
+            println!("FAIL bundled opencode.version missing: {}", paths.bundled_version_file().display());
+            fails += 1;
+        }
+    }
+    for line in bun_lines() {
+        println!("{}", line);
+    }
+    for line in shim_lines(paths) {
+        println!("{}", line);
+    }
+    for line in originals_lines(paths, false) {
+        println!("{}", line);
+    }
+    if paths.state_dir.exists() {
+        println!("PASS state dir exists: {}", paths.state_dir.display());
+    } else {
+        println!("WARN state dir missing: {}", paths.state_dir.display());
+    }
+    if paths.log_file().exists() {
+        println!("PASS log file exists: {}", paths.log_file().display());
+    } else {
+        println!("WARN log file missing: {}", paths.log_file().display());
+    }
+    if paths.backups_dir.exists() {
+        println!("PASS backups dir exists: {}", paths.backups_dir.display());
+    } else {
+        println!("WARN backups dir absent: {}", paths.backups_dir.display());
+    }
+    for line in plugin_doctor_lines(paths) {
+        println!("{}", line);
+    }
+    if fails > 0 {
+        println!("doctor: FAIL ({} failures)", fails);
+        1
+    } else {
+        println!("doctor: PASS (warnings allowed)");
+        0
+    }
+}
+
+fn do_version(paths: &Paths) -> i32 {
+    println!("opencode3-wrapper v{}", env!("CARGO_PKG_VERSION"));
+    let exe = paths.native_exe();
+    if exe.exists() {
+        match run_version(&exe) {
+            Some((v, _)) => println!("opencode-native v{}", v),
+            None => println!("opencode-native: present but --version not runnable"),
+        }
+    } else {
+        println!("opencode-native: missing ({})", exe.display());
+    }
+    0
+}
+
+fn do_selftest(paths: &Paths) -> i32 {
+    if let Err(e) = ensure_state(paths) {
+        eprintln!("ERROR {}", e);
+        return 1;
+    }
+    let before = installed_version(paths);
+    let rel = match fetch_latest() {
+        Ok(r) => r,
+        Err(e) => {
+            println!("FAIL selftest fetch latest failed: {}", e);
+            log_line(paths, &format!("ERROR selftest fetch latest failed: {}", e));
+            return 1;
+        }
+    };
+    println!("selftest latest: v{} asset={}", rel.version_str, rel.asset_name);
+    let staging_base = paths.state_dir.join(staging_dir_name());
+    if let Err(e) = fs::create_dir_all(&staging_base) {
+        println!("FAIL selftest create staging failed: {}", e);
+        return 1;
+    }
+    let result: Result<(String, semver::Version)> = (|| {
+        let hash = download_and_verify(&rel, &staging_base)?;
+        let unpack_dir = staging_base.join("unpacked");
+        unpack_tar_gz(&staging_base.join(&rel.asset_name), &unpack_dir)?;
+        let staged_exe = find_native_exe(&unpack_dir)
+            .ok_or_else(|| anyhow!("staged opencode-native.exe not found"))?;
+        let (v, _) = run_version(&staged_exe)
+            .ok_or_else(|| anyhow!("staged --version failed"))?;
+        if v != rel.version {
+            bail!("staged --version v{} != latest v{}", v, rel.version_str);
+        }
+        Ok((hash, v))
+    })();
+    clean_dir(&staging_base);
+    match result {
+        Ok((hash, v)) => {
+            println!("PASS selftest verified sha256={}", hash);
+            println!("PASS selftest staged --version: v{}", v);
+            println!("PASS selftest staging cleaned: {}", staging_base.display());
+            let after = installed_version(paths);
+            println!(
+                "selftest installed untouched: before={} after={}",
+                before
+                    .as_ref()
+                    .map(|x| format!("v{}", x))
+                    .unwrap_or_else(|| "none".to_string()),
+                after
+                    .as_ref()
+                    .map(|x| format!("v{}", x))
+                    .unwrap_or_else(|| "none".to_string())
+            );
+            log_line(
+                paths,
+                &format!("selftest PASS latest=v{} sha256={} staged=v{}", rel.version_str, hash, v),
+            );
+            0
+        }
+        Err(e) => {
+            println!("FAIL selftest: {}", e);
+            log_line(paths, &format!("ERROR selftest failed: {}", e));
+            1
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BunDecision {
+    Respect(String),
+    Inject(PathBuf),
+    NoBun,
+}
+
+fn decide_bun(env_val: Option<String>, candidates: &[(PathBuf, bool)]) -> BunDecision {
+    if let Some(v) = env_val {
+        if !v.is_empty() {
+            return BunDecision::Respect(v);
+        }
+    }
+    for (path, exists) in candidates {
+        if *exists {
+            return BunDecision::Inject(path.clone());
+        }
+    }
+    BunDecision::NoBun
+}
+
+fn highest_versioned_name(names: &[String]) -> Option<String> {
+    let mut best: Option<(semver::Version, String)> = None;
+    for name in names {
+        if name == "current" {
+            continue;
+        }
+        let Some(v) = parse_version_str(name) else {
+            continue;
+        };
+        let replace = match &best {
+            None => true,
+            Some((cur, _)) => v > *cur,
+        };
+        if replace {
+            best = Some((v, name.clone()));
+        }
+    }
+    best.map(|(_, n)| n)
+}
+
+fn bun_candidates() -> Vec<(PathBuf, bool)> {
+    #[cfg(windows)]
+    {
+        let base = env::var_os("SCOOP")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("scoop"))
+            .join("apps")
+            .join("bun");
+        let current = base.join("current").join("bun.exe");
+        let mut list: Vec<(PathBuf, bool)> = vec![(current.clone(), current.exists())];
+        let names: Vec<String> = fs::read_dir(&base)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.path().is_dir())
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(name) = highest_versioned_name(&names) {
+            let cand = base.join(name).join("bun.exe");
+            list.push((cand.clone(), cand.exists()));
+        }
+        let shims = base.parent().and_then(|apps| apps.parent()).map(|scoop| scoop.join("shims").join("bun.exe")).unwrap_or_else(|| PathBuf::from("bun.exe"));
+        list.push((shims.clone(), shims.exists()));
+        return list;
+    }
+    #[cfg(not(windows))]
+    {
+        let mut list: Vec<(PathBuf, bool)> = Vec::new();
+        let home = home_dir();
+        for cand in [
+            home.join(".bun").join("bin").join("bun"),
+            PathBuf::from("/opt/homebrew/bin/bun"),
+            PathBuf::from("/usr/local/bin/bun"),
+        ] {
+            list.push((cand.clone(), cand.exists()));
+        }
+        if let Some(paths) = env::var_os("PATH") {
+            for dir in env::split_paths(&paths) {
+                let cand = dir.join("bun");
+                if cand.exists() {
+                    list.push((cand.clone(), true));
+                    break;
+                }
+            }
+        }
+        return list;
+    }
+    #[allow(unreachable_code)]
+    Vec::new()
+}
+
+fn bun_lines() -> Vec<String> {
+    let env_val = env::var("OPENCODE_BUN").ok();
+    let mut lines: Vec<String> = Vec::new();
+    match &env_val {
+        Some(v) if !v.is_empty() => lines.push(format!("OPENCODE_BUN: {}", v)),
+        _ => lines.push("OPENCODE_BUN: unset".to_string()),
+    }
+    match decide_bun(env_val, &bun_candidates()) {
+        BunDecision::Respect(v) => {
+            lines.push("bun effective source: env".to_string());
+            if !Path::new(&v).is_absolute() {
+                lines.push(format!("WARN OPENCODE_BUN set but relative: {}", v));
+            }
+        }
+        BunDecision::Inject(cand) => lines.push(format!(
+            "bun effective source: inject-candidate {} (env-unset)",
+            cand.display()
+        )),
+        BunDecision::NoBun => {
+            lines.push("bun effective source: none".to_string());
+            lines.push("WARN OPENCODE_BUN unset and no bun candidate found".to_string());
+        }
+    }
+    lines
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompatDecision {
+    HasTui,
+    WouldStub,
+    WouldStubCheck,
+    SkipNotPlugin,
+}
+
+fn compat_decision(
+    _name: &str,
+    plugin_like: bool,
+    has_tui_file: bool,
+    pkg_has_tui_export: bool,
+    check_only: bool,
+) -> CompatDecision {
+    if !plugin_like {
+        CompatDecision::SkipNotPlugin
+    } else if has_tui_file || pkg_has_tui_export {
+        CompatDecision::HasTui
+    } else if check_only {
+        CompatDecision::WouldStubCheck
+    } else {
+        CompatDecision::WouldStub
+    }
+}
+
+fn stub_content(name: &str) -> String {
+    let id = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        "import {{ Plugin }} from \"@opencode/plugin/tui\"\n\nexport default Plugin.define({{\n  id: {},\n  setup: async () => {{}},\n}})\n",
+        id
+    )
+}
+
+fn pkg_has_tui_export(text: &str) -> Result<bool, serde_json::Error> {
+    let value: Value = serde_json::from_str(text)?;
+    Ok(value
+        .get("exports")
+        .and_then(|e| e.as_object())
+        .map(|o| o.contains_key("./tui"))
+        .unwrap_or(false))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum JsoncToken {
+    Str(String),
+    Punct(char),
+}
+
+fn tokenize_jsonc(text: &str) -> Vec<JsoncToken> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut tokens: Vec<JsoncToken> = Vec::new();
+    let mut i: usize = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        if c == '"' {
+            i += 1;
+            let mut s = String::new();
+            while i < chars.len() {
+                let ch = chars[i];
+                if ch == '"' {
+                    i += 1;
+                    break;
+                }
+                if ch == '\\' {
+                    i += 1;
+                    if i >= chars.len() {
+                        break;
+                    }
+                    let e = chars[i];
+                    match e {
+                        'u' => {
+                            if i + 4 < chars.len() {
+                                let hex: String = chars[i + 1..i + 5].iter().collect();
+                                if let Ok(n) = u32::from_str_radix(&hex, 16) {
+                                    if let Some(decoded) = char::from_u32(n) {
+                                        s.push(decoded);
+                                    }
+                                }
+                                i += 4;
+                            } else {
+                                s.push('u');
+                            }
+                        }
+                        'n' => s.push('\n'),
+                        't' => s.push('\t'),
+                        'r' => s.push('\r'),
+                        'b' => s.push('\u{0008}'),
+                        'f' => s.push('\u{000C}'),
+                        other => s.push(other),
+                    }
+                    i += 1;
+                    continue;
+                }
+                s.push(ch);
+                i += 1;
+            }
+            tokens.push(JsoncToken::Str(s));
+            continue;
+        }
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        tokens.push(JsoncToken::Punct(c));
+        i += 1;
+    }
+    tokens
+}
+
+fn extract_plugins_specs(text: &str) -> Vec<String> {
+    let tokens = tokenize_jsonc(text);
+    let mut result: Vec<String> = Vec::new();
+    let mut idx: usize = 0;
+    while idx < tokens.len() {
+        if tokens[idx] == JsoncToken::Str("plugins".to_string()) {
+            if idx + 2 < tokens.len()
+                && tokens[idx + 1] == JsoncToken::Punct(':')
+                && tokens[idx + 2] == JsoncToken::Punct('[')
+            {
+                let mut depth: i32 = 1;
+                let mut j: usize = idx + 3;
+                while j < tokens.len() && depth > 0 {
+                    match &tokens[j] {
+                        JsoncToken::Punct('[') => depth += 1,
+                        JsoncToken::Punct(']') => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        JsoncToken::Str(s) => {
+                            if depth == 1 {
+                                result.push(s.clone());
+                            }
+                        }
+                        JsoncToken::Punct(_) => {}
+                    }
+                    j += 1;
+                }
+                idx = j;
+            }
+        }
+        idx += 1;
+    }
+    result
+}
+
+fn parse_plugin_spec(spec: &str) -> (String, Option<String>) {
+    if let Some(rest) = spec.strip_prefix('@') {
+        if let Some(pos) = rest.rfind('@') {
+            if pos + 1 < rest.len() {
+                return (
+                    format!("@{}", &rest[..pos]),
+                    Some(rest[pos + 1..].to_string()),
+                );
+            }
+        }
+        return (spec.to_string(), None);
+    }
+    if let Some(pos) = spec.rfind('@') {
+        if pos > 0 && pos + 1 < spec.len() {
+            return (
+                spec[..pos].to_string(),
+                Some(spec[pos + 1..].to_string()),
+            );
+        }
+    }
+    (spec.to_string(), None)
+}
+
+struct PluginDirScan {
+    name: String,
+    path: PathBuf,
+    decision: CompatDecision,
+    skip_reason: Option<String>,
+    warn_bad_pkg: bool,
+    warn_detail: String,
+    tui_source: String,
+}
+
+fn scan_one_plugin_dir(path: &Path, name: String, check_only: bool) -> PluginDirScan {
+    let plugin_like = ["index.js", "index.ts", "index.tsx", "index.mjs", "package.json"]
+        .iter()
+        .any(|f| path.join(f).is_file());
+    let mut tui_file: Option<String> = None;
+    for f in ["tui.js", "tui.ts", "tui.tsx", "tui.mjs"] {
+        if path.join(f).is_file() {
+            tui_file = Some(f.to_string());
+            break;
+        }
+    }
+    if tui_file.is_none() {
+        for f in ["index.js", "index.ts", "index.tsx", "index.mjs"] {
+            if path.join("tui").join(f).is_file() {
+                tui_file = Some(format!("tui/{}", f));
+                break;
+            }
+        }
+    }
+    let pkg_path = path.join("package.json");
+    let mut pkg_export = false;
+    let mut warn_bad_pkg = false;
+    let mut warn_detail = String::new();
+    if pkg_path.is_file() {
+        match fs::read_to_string(&pkg_path) {
+            Ok(text) => match pkg_has_tui_export(&text) {
+                Ok(b) => pkg_export = b,
+                Err(e) => {
+                    warn_bad_pkg = true;
+                    warn_detail = format!("bad-package-json parse error: {}", e);
+                }
+            },
+            Err(e) => {
+                warn_bad_pkg = true;
+                warn_detail = format!("bad-package-json unreadable: {}", e);
+            }
+        }
+    }
+    let decision = compat_decision(
+        &name,
+        plugin_like,
+        tui_file.is_some(),
+        pkg_export,
+        check_only,
+    );
+    let tui_source = if let Some(tf) = tui_file {
+        tf
+    } else if pkg_export {
+        "package.json './tui' export".to_string()
+    } else {
+        String::new()
+    };
+    PluginDirScan {
+        name,
+        path: path.to_path_buf(),
+        decision,
+        skip_reason: None,
+        warn_bad_pkg,
+        warn_detail,
+        tui_source,
+    }
+}
+
+fn scan_plugins(
+    plugins_dir: &Path,
+    check_only: bool,
+) -> Result<Vec<PluginDirScan>, std::io::Error> {
+    let mut entries: Vec<_> = fs::read_dir(plugins_dir)?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name().to_string_lossy().to_string());
+    let mut scans: Vec<PluginDirScan> = Vec::new();
+    for entry in entries {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name == "node_modules" {
+            let reason = if name == "node_modules" {
+                "node_modules".to_string()
+            } else {
+                "hidden".to_string()
+            };
+            scans.push(PluginDirScan {
+                name,
+                path,
+                decision: CompatDecision::SkipNotPlugin,
+                skip_reason: Some(reason),
+                warn_bad_pkg: false,
+                warn_detail: String::new(),
+                tui_source: String::new(),
+            });
+            continue;
+        }
+        scans.push(scan_one_plugin_dir(&path, name, check_only));
+    }
+    Ok(scans)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfiguredClass {
+    HasTui,
+    ServerOnly,
+    NotFound,
+}
+
+fn cache_bases(root: &Path) -> Vec<PathBuf> {
+    let mut bases: Vec<PathBuf> =
+        vec![root.join(".cache").join("opencode").join("npm")];
+    let home = env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users\nathan"));
+    let home_base = home.join(".cache").join("opencode").join("npm");
+    if !bases[0].exists() && home_base.exists() {
+        bases.push(home_base);
+    }
+    bases
+}
+
+fn max_numeric_generation(dir: &Path) -> Option<String> {
+    let entries: Vec<_> = fs::read_dir(dir).ok()?.flatten().collect();
+    let mut best: Option<(u64, String)> = None;
+    for entry in entries {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(n) = name.parse::<u64>() else {
+            continue;
+        };
+        let replace = match &best {
+            None => true,
+            Some((cur, _)) => n > *cur,
+        };
+        if replace {
+            best = Some((n, name));
+        }
+    }
+    best.map(|(_, n)| n)
+}
+
+fn locate_cache_manifest_in_base(
+    base: &Path,
+    name: &str,
+    version: Option<&str>,
+) -> (Option<PathBuf>, PathBuf) {
+    let base = base.to_path_buf();
+    let cache_dir: Option<PathBuf> = match version {
+        Some(v) => {
+            let d = base.join(format!("{}@{}", name, v));
+            if d.is_dir() {
+                Some(d)
+            } else {
+                None
+            }
+        }
+        None => {
+            let latest = base.join(format!("{}@latest", name));
+            if latest.is_dir() {
+                Some(latest)
+            } else {
+                let (parent, prefix) = match name.strip_prefix('@') {
+                    Some(rest) => match rest.split_once('/') {
+                        Some((scope, plain)) => (
+                            base.join(format!("@{}", scope)),
+                            format!("{}@", plain),
+                        ),
+                        None => (base.clone(), format!("{}@", name)),
+                    },
+                    None => (base.clone(), format!("{}@", name)),
+                };
+                let mut cands: Vec<PathBuf> = fs::read_dir(&parent)
+                    .map(|rd| {
+                        rd.flatten()
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.is_dir()
+                                    && p.file_name()
+                                        .map(|n| n.to_string_lossy().starts_with(&prefix))
+                                        .unwrap_or(false)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                cands.sort();
+                cands.pop()
+            }
+        }
+    };
+    match cache_dir {
+        Some(dir) => match max_numeric_generation(&dir) {
+            Some(gen) => {
+                let manifest = dir
+                    .join(gen)
+                    .join("node_modules")
+                    .join(name)
+                    .join("package.json");
+                (Some(manifest.clone()), manifest)
+            }
+            None => {
+                let expected = dir
+                    .join("<generation>")
+                    .join("node_modules")
+                    .join(name)
+                    .join("package.json");
+                (None, expected)
+            }
+        },
+        None => {
+            let expected = match version {
+                Some(v) => base.join(format!("{}@{}", name, v)),
+                None => base.join(format!("{}@latest", name)),
+            };
+            (None, expected)
+        }
+    }
+}
+
+fn locate_cache_manifest(
+    root: &Path,
+    name: &str,
+    version: Option<&str>,
+) -> (Option<PathBuf>, PathBuf) {
+    let mut first_detail: Option<PathBuf> = None;
+    for base in cache_bases(root) {
+        let (manifest, detail) = locate_cache_manifest_in_base(&base, name, version);
+        if first_detail.is_none() {
+            first_detail = Some(detail.clone());
+        }
+        if manifest.is_some() {
+            return (manifest, detail);
+        }
+    }
+    let fallback = cache_bases(root)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from(".cache"));
+    (None, first_detail.unwrap_or(fallback))
+}
+
+fn classify_configured(root: &Path, spec: &str) -> (ConfiguredClass, PathBuf) {
+    let (name, version) = parse_plugin_spec(spec);
+    let (manifest_opt, detail) = locate_cache_manifest(root, &name, version.as_deref());
+    let Some(manifest) = manifest_opt else {
+        return (ConfiguredClass::NotFound, detail);
+    };
+    match fs::read_to_string(&manifest) {
+        Ok(text) => match pkg_has_tui_export(&text) {
+            Ok(true) => (ConfiguredClass::HasTui, manifest),
+            Ok(false) => (ConfiguredClass::ServerOnly, manifest),
+            Err(_) => (ConfiguredClass::NotFound, manifest),
+        },
+        Err(_) => (ConfiguredClass::NotFound, manifest),
+    }
+}
+
+fn configured_report(root: &Path) -> (Vec<String>, (usize, usize, usize)) {
+    let mut lines: Vec<String> = Vec::new();
+    let mut counts: (usize, usize, usize) = (0, 0, 0);
+    let cfg_path = root.join("opencode.jsonc");
+    let specs = fs::read_to_string(&cfg_path)
+        .map(|t| extract_plugins_specs(&t))
+        .unwrap_or_default();
+    for spec in &specs {
+        let (class, path) = classify_configured(root, spec);
+        let cat = match class {
+            ConfiguredClass::HasTui => {
+                counts.0 += 1;
+                "CONFIGURED-HAS-TUI"
+            }
+            ConfiguredClass::ServerOnly => {
+                counts.1 += 1;
+                "CONFIGURED-SERVER-ONLY"
+            }
+            ConfiguredClass::NotFound => {
+                counts.2 += 1;
+                "CONFIGURED-NOT-FOUND"
+            }
+        };
+        if class == ConfiguredClass::NotFound {
+            lines.push(format!("configured {}: {} (WARN) {}", spec, cat, path.display()));
+        } else {
+            lines.push(format!("configured {}: {} {}", spec, cat, path.display()));
+        }
+    }
+    let client_path = root.join("cli.json");
+    let client_specs = fs::read_to_string(&client_path)
+        .map(|t| extract_plugins_specs(&t))
+        .unwrap_or_default();
+    if client_specs.is_empty() {
+        lines.push("client-configured: none".to_string());
+    } else {
+        for spec in &client_specs {
+            let (class, path) = classify_configured(root, spec);
+            let cat = match class {
+                ConfiguredClass::HasTui => "CLIENT-CONFIGURED-HAS-TUI",
+                ConfiguredClass::ServerOnly => "CLIENT-CONFIGURED-SERVER-ONLY",
+                ConfiguredClass::NotFound => "CLIENT-CONFIGURED-NOT-FOUND",
+            };
+            if class == ConfiguredClass::NotFound {
+                lines.push(format!(
+                    "client-configured {}: {} (WARN) {}",
+                    spec,
+                    cat,
+                    path.display()
+                ));
+            } else {
+                lines.push(format!(
+                    "client-configured {}: {} {}",
+                    spec,
+                    cat,
+                    path.display()
+                ));
+            }
+        }
+    }
+    (lines, counts)
+}
+
+fn plugin_doctor_lines(paths: &Paths) -> Vec<String> {
+    let mut lines: Vec<String> =
+        vec![format!("plugins_dir: {}", paths.plugins_dir.display())];
+    match scan_plugins(&paths.plugins_dir, true) {
+        Ok(scans) => {
+            let mut has_tui: usize = 0;
+            let mut missing_tui: usize = 0;
+            let mut skip: usize = 0;
+            let mut warn: usize = 0;
+            for scan in &scans {
+                match scan.decision {
+                    CompatDecision::HasTui => has_tui += 1,
+                    CompatDecision::WouldStub | CompatDecision::WouldStubCheck => {
+                        missing_tui += 1
+                    }
+                    CompatDecision::SkipNotPlugin => skip += 1,
+                }
+                if scan.warn_bad_pkg {
+                    warn += 1;
+                }
+            }
+            lines.push(format!(
+                "plugins scan: has-tui={} missing-tui={} skip-not-plugin={} warn={}",
+                has_tui, missing_tui, skip, warn
+            ));
+            let (cfg_lines, counts) = configured_report(&paths.root);
+            lines.extend(cfg_lines);
+            lines.push(format!(
+                "plugins configured: has-tui={} server-only={} not-found={}",
+                counts.0, counts.1, counts.2
+            ));
+            for scan in &scans {
+                if matches!(
+                    scan.decision,
+                    CompatDecision::WouldStub | CompatDecision::WouldStubCheck
+                ) {
+                    lines.push(format!(
+                        "WARN plugin '{}' missing tui; remedy: run: opencode3 compat",
+                        scan.name
+                    ));
+                }
+            }
+        }
+        Err(e) => lines.push(format!(
+            "WARN plugins dir unreadable: {}: {}",
+            paths.plugins_dir.display(),
+            e
+        )),
+    }
+    lines
+}
+
+fn write_stub_new(stub_path: &Path, name: &str) -> std::io::Result<bool> {
+    match OpenOptions::new().write(true).create_new(true).open(stub_path) {
+        Ok(mut f) => {
+            f.write_all(stub_content(name).as_bytes())?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn do_compat(paths: &Paths, extra: &[String]) -> i32 {
+    let check_only = match extra.len() {
+        0 => false,
+        1 if extra[0] == "--check" => true,
+        _ => {
+            eprintln!("usage: opencode3 compat [--check]");
+            eprintln!("compat applies missing-tui stubs; compat --check reports only");
+            return 2;
+        }
+    };
+    let scans = match scan_plugins(&paths.plugins_dir, check_only) {
+        Ok(s) => s,
+        Err(e) => {
+            println!(
+                "ERROR plugins dir unreadable: {}: {}",
+                paths.plugins_dir.display(),
+                e
+            );
+            return 1;
+        }
+    };
+    let mut had_write_error = false;
+    for scan in &scans {
+        if let Some(reason) = &scan.skip_reason {
+            println!("compat {}: SKIP-NOT-PLUGIN {}", scan.name, reason);
+            continue;
+        }
+        let warn_prefix = if scan.warn_bad_pkg {
+            format!("WARN {}; ", scan.warn_detail)
+        } else {
+            String::new()
+        };
+        match scan.decision {
+            CompatDecision::HasTui => {
+                println!(
+                    "compat {}: {}HAS-TUI {}",
+                    scan.name, warn_prefix, scan.tui_source
+                );
+            }
+            CompatDecision::SkipNotPlugin => {
+                println!("compat {}: {}SKIP-NOT-PLUGIN", scan.name, warn_prefix);
+            }
+            CompatDecision::WouldStubCheck => {
+                println!(
+                    "compat {}: {}WOULD-STUB tui.js missing",
+                    scan.name, warn_prefix
+                );
+            }
+            CompatDecision::WouldStub => {
+                let stub_path = scan.path.join("tui.js");
+                match write_stub_new(&stub_path, &scan.name) {
+                    Ok(true) => {
+                        println!(
+                            "compat {}: {}STUBBED {}",
+                            scan.name,
+                            warn_prefix,
+                            stub_path.display()
+                        );
+                    }
+                    Ok(false) => {
+                        println!("compat {}: {}HAS-TUI tui.js present", scan.name, warn_prefix);
+                    }
+                    Err(e) => {
+                        had_write_error = true;
+                        println!(
+                            "compat {}: {}ERROR stub-write-failed {}: {}",
+                            scan.name,
+                            warn_prefix,
+                            stub_path.display(),
+                            e
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for line in configured_report(&paths.root).0 {
+        println!("{}", line);
+    }
+    if had_write_error {
+        1
+    } else {
+        0
+    }
+}
+fn do_launch(paths: &Paths, args: &[String]) -> i32 {
+    let _ = ensure_state(paths);
+    let exe = paths.native_exe();
+    if !exe.exists() {
+        log_line(paths, "native exe missing; running maintain inline before launch");
+        let _ = do_maintain(paths);
+        if !exe.exists() {
+            eprintln!("ERROR native exe still missing after maintain: {}", exe.display());
+            return 1;
+        }
+    } else if is_stale(read_last_check(paths), now_unix()) {
+        if let Ok(self_exe) = env::current_exe() {
+            let mut spawn_cmd = Command::new(self_exe);
+            spawn_cmd
+                .arg("maintain")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            spawn_cmd.creation_flags(CREATE_NO_WINDOW);
+            let spawned = spawn_cmd.spawn();
+            if let Ok(mut child) = spawned {
+                let _ = child.try_wait();
+            }
+        }
+    }
+    let decision = decide_bun(env::var("OPENCODE_BUN").ok(), &bun_candidates());
+    let mut cmd = Command::new(&exe);
+    cmd.args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    match &decision {
+        BunDecision::Respect(_) => {}
+        BunDecision::Inject(cand) => {
+            log_file_only(
+                paths,
+                &format!("OPENCODE_BUN injection: {} (env-unset)", cand.display()),
+            );
+            cmd.env("OPENCODE_BUN", cand);
+        }
+        BunDecision::NoBun => {
+            log_file_only(
+                paths,
+                "OPENCODE_BUN: no bun candidate found; spawning without injection (env-unset)",
+            );
+        }
+    }
+    let status = cmd.status();
+    match status {
+        Ok(s) => s.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("ERROR launch failed: {}", e);
+            1
+        }
+    }
+}
+
+fn do_install_shim(paths: &Paths) -> i32 {
+    let src = match env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("ERROR current exe: {}", e);
+            return 1;
+        }
+    };
+    let dst = paths.shim_exe();
+    if src == dst {
+        println!("shim already current exe: {}", dst.display());
+        return 0;
+    }
+    if let Err(e) = fs::create_dir_all(&paths.bin_dir) {
+        eprintln!("ERROR create bin dir {}: {}", paths.bin_dir.display(), e);
+        return 1;
+    }
+    match fs::copy(&src, &dst) {
+        Ok(_) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
+            }
+            println!("installed shim: {} -> {}", src.display(), dst.display());
+            println!("ensure {} is on your PATH", paths.bin_dir.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("ERROR copy shim to {}: {}", dst.display(), e);
+            1
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let paths = Paths::from_env();
+    let args: Vec<String> = env::args().skip(1).collect();
+    let code: i32 = match args.first().map(|s| s.as_str()) {
+        Some("maintain") => do_maintain(&paths),
+        Some("check") => do_check(&paths),
+        Some("doctor") => do_doctor(&paths),
+        Some("version") => do_version(&paths),
+        Some("selftest") => do_selftest(&paths),
+        Some("compat") => do_compat(&paths, &args[1..]),
+        Some("install-shim") => do_install_shim(&paths),
+        _ => do_launch(&paths, &args),
+    };
+    ExitCode::from(code.clamp(0, 255) as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_version_output() {
+        let v = parse_version_from_output("opencode-native v0.1.0-preview.3\n").unwrap();
+        assert_eq!(v.to_string(), "0.1.0-preview.3");
+        let v2 = parse_version_from_output("something v1.2.3 other").unwrap();
+        assert_eq!(v2.to_string(), "1.2.3");
+        assert!(parse_version_from_output("no version here").is_none());
+        assert!(parse_version_from_output("opencode-native v").is_none());
+    }
+
+    #[test]
+    fn parse_version_str_variants() {
+        assert_eq!(parse_version_str(" 0.1.0-preview.5 \n").unwrap().to_string(), "0.1.0-preview.5");
+        assert_eq!(parse_version_str("v2.4.6").unwrap().to_string(), "2.4.6");
+        assert!(parse_version_str("not-a-version").is_none());
+    }
+
+    #[test]
+    fn select_latest_preview_and_release() {
+        let tags = vec![
+            "cli-rs-v0.1.0-preview.3".to_string(),
+            "cli-rs-v0.1.0-preview.5".to_string(),
+            "v9.9.9".to_string(),
+            "cli-rs-v0.0.9".to_string(),
+        ];
+        let (ver_str, ver) = select_latest(&tags).unwrap();
+        assert_eq!(ver_str, "0.1.0-preview.5");
+        assert_eq!(ver.to_string(), "0.1.0-preview.5");
+        let tags2 = vec![
+            "cli-rs-v0.1.0-preview.5".to_string(),
+            "cli-rs-v0.1.0".to_string(),
+        ];
+        let (ver_str2, _) = select_latest(&tags2).unwrap();
+        assert_eq!(ver_str2, "0.1.0");
+        assert!(select_latest(&vec!["other-v1.0.0".to_string()]).is_none());
+    }
+
+    #[test]
+    fn asset_name_construction() {
+        #[cfg(windows)]
+        assert_eq!(
+            asset_filename("0.1.0-preview.5"),
+            "opencode-native-0.1.0-preview.5-x86_64-pc-windows-msvc.tar.gz"
+        );
+        #[cfg(not(windows))]
+        assert!(asset_filename("0.1.0-preview.5").ends_with(".tar.gz"));
+        assert!(asset_filename("0.1.0").contains("0.1.0"));
+        assert!(platform_triple().is_some());
+    }
+
+    #[test]
+    fn pick_asset_prefers_exact_platform() {
+        let names: Vec<String> = [
+            "opencode-native-0.1.0-x86_64-pc-windows-msvc.tar.gz",
+            "opencode-native-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+            "opencode-native-0.1.0-aarch64-apple-darwin.tar.gz",
+            "SHA256SUMS",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let picked = pick_asset_name(&names, "0.1.0").unwrap();
+        assert_eq!(picked, asset_filename("0.1.0"));
+    }
+
+    #[test]
+    fn staleness_decision() {
+        let now: i64 = 1_000_000;
+        assert!(is_stale(None, now));
+        assert!(is_stale(Some(now - 20 * 60 * 60), now));
+        assert!(is_stale(Some(now - 20 * 60 * 60 - 1), now));
+        assert!(!is_stale(Some(now - 20 * 60 * 60 + 1), now));
+        assert!(!is_stale(Some(now), now));
+    }
+
+    #[test]
+    fn bun_respect_set_absolute() {
+        let cand = vec![(PathBuf::from("cand.exe"), true)];
+        let val = r"C:\Users\nathan\scoop\apps\bun\current\bun.exe".to_string();
+        assert_eq!(
+            decide_bun(Some(val.clone()), &cand),
+            BunDecision::Respect(val)
+        );
+    }
+
+    #[test]
+    fn bun_respect_set_relative_no_injection() {
+        let cand = vec![(PathBuf::from("cand.exe"), true)];
+        assert_eq!(
+            decide_bun(Some(r"relative\bun.exe".to_string()), &cand),
+            BunDecision::Respect(r"relative\bun.exe".to_string())
+        );
+    }
+
+    #[test]
+    fn bun_empty_string_treated_as_unset() {
+        let cand = vec![(PathBuf::from("cand.exe"), true)];
+        assert_eq!(
+            decide_bun(Some(String::new()), &cand),
+            BunDecision::Inject(PathBuf::from("cand.exe"))
+        );
+    }
+
+    #[test]
+    fn bun_inject_first_existing() {
+        let cand = vec![
+            (PathBuf::from("missing.exe"), false),
+            (PathBuf::from("found.exe"), true),
+            (PathBuf::from("later.exe"), true),
+        ];
+        assert_eq!(
+            decide_bun(None, &cand),
+            BunDecision::Inject(PathBuf::from("found.exe"))
+        );
+    }
+
+    #[test]
+    fn bun_none_found() {
+        let cand = vec![(PathBuf::from("a.exe"), false)];
+        assert_eq!(decide_bun(None, &cand), BunDecision::NoBun);
+        assert_eq!(decide_bun(Some(String::new()), &[]), BunDecision::NoBun);
+    }
+
+    #[test]
+    fn bun_highest_versioned_name() {
+        let names = vec![
+            "current".to_string(),
+            "1.4.5".to_string(),
+            "1.3.14".to_string(),
+            "junk".to_string(),
+            "1.10.0".to_string(),
+        ];
+        assert_eq!(highest_versioned_name(&names), Some("1.10.0".to_string()));
+        assert_eq!(
+            highest_versioned_name(&["current".to_string()]),
+            None
+        );
+    }
+
+    #[test]
+    fn compat_decision_cases() {
+        assert_eq!(
+            compat_decision("x", false, true, true, false),
+            CompatDecision::SkipNotPlugin
+        );
+        assert_eq!(
+            compat_decision("x", true, true, false, false),
+            CompatDecision::HasTui
+        );
+        assert_eq!(
+            compat_decision("x", true, false, true, true),
+            CompatDecision::HasTui
+        );
+        assert_eq!(
+            compat_decision("x", true, false, false, false),
+            CompatDecision::WouldStub
+        );
+        assert_eq!(
+            compat_decision("x", true, false, false, true),
+            CompatDecision::WouldStubCheck
+        );
+        assert_eq!(
+            compat_decision("x", false, false, false, true),
+            CompatDecision::SkipNotPlugin
+        );
+    }
+
+    #[test]
+    fn stub_content_exact() {
+        let expected = "import { Plugin } from \"@opencode/plugin/tui\"\n\nexport default Plugin.define({\n  id: \"fake-server\",\n  setup: async () => {},\n})\n";
+        assert_eq!(stub_content("fake-server"), expected);
+    }
+
+    #[test]
+    fn stub_content_id_escaping() {
+        let name = "a\"b\\c";
+        let expected = "import { Plugin } from \"@opencode/plugin/tui\"\n\nexport default Plugin.define({\n  id: \"a\\\"b\\\\c\",\n  setup: async () => {},\n})\n";
+        assert_eq!(stub_content(name), expected);
+    }
+
+    #[test]
+    fn jsonc_plugins_extractor() {
+        let text = "// \"plugins\": [\"commented@9.9.9\"]\n/* \"plugins\": [\"blocked@9.9.9\"] */\n{\n  \"theme\": \"a ] bracket // not a comment\",\n  \"plugins\": [\n    \"fake-server-only@1.0.0\", // trailing comment\n    \"weird]name@1.0.0\",\n    \"oc-title@0.3.1\",\n  ],\n}\n";
+        assert_eq!(
+            extract_plugins_specs(text),
+            vec![
+                "fake-server-only@1.0.0".to_string(),
+                "weird]name@1.0.0".to_string(),
+                "oc-title@0.3.1".to_string()
+            ]
+        );
+        assert!(extract_plugins_specs("{}").is_empty());
+        assert!(extract_plugins_specs("").is_empty());
+    }
+
+    #[test]
+    fn plugin_spec_parse() {
+        assert_eq!(
+            parse_plugin_spec("@scope/name@1.2.3"),
+            ("@scope/name".to_string(), Some("1.2.3".to_string()))
+        );
+        assert_eq!(
+            parse_plugin_spec("oc-title@0.3.1"),
+            ("oc-title".to_string(), Some("0.3.1".to_string()))
+        );
+        assert_eq!(
+            parse_plugin_spec("oc-title"),
+            ("oc-title".to_string(), None)
+        );
+        assert_eq!(
+            parse_plugin_spec("@scope/name"),
+            ("@scope/name".to_string(), None)
+        );
+        assert_eq!(
+            parse_plugin_spec("name@"),
+            ("name@".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn pkg_exports_tui_detection() {
+        assert!(pkg_has_tui_export("{\"exports\":{\".\":\"./index.js\",\"./tui\":\"./ui.js\"}}").unwrap());
+        assert!(!pkg_has_tui_export("{\"exports\":{\".\":\"./index.js\"}}").unwrap());
+        assert!(!pkg_has_tui_export("{\"name\":\"x\"}").unwrap());
+        assert!(pkg_has_tui_export("{not json").is_err());
+    }
+    #[test]
+    fn hash_hex_known_vector() {
+        assert_eq!(
+            hash_hex_bytes(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}
