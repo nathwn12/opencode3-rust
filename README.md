@@ -22,7 +22,7 @@ Upstream ships no Windows ARM64 or musl Linux build; on those targets `maintain`
 
    ```sh
    opencode3 maintain   # installs the latest cli-rs client (verified, with backup)
-   opencode3 doctor     # health report: every line should PASS
+   opencode3 doctor     # health report + auto-heal of safe local state
    opencode3            # launch — this is your normal entry point from now on
    ```
 
@@ -40,8 +40,9 @@ The first argument selects the mode. Any other first argument is passed through 
 | --- | --- |
 | `opencode3 [args...]` | Launch. Missing client → `maintain` inline first. Stale check (≥20h) → detached background `maintain`, then launch immediately. |
 | `opencode3 maintain` | Full updater (below). The only mode that swaps the install folder. Never writes the bin directory. |
+| `opencode3 update` | Same updater, named for the job: installs the latest upstream client when newer. |
 | `opencode3 check` | Installed vs latest + system status. Network: releases API only. No download, no swap. |
-| `opencode3 doctor` | Local-only health report (no network). PASS/WARN/FAIL lines; nonzero exit only on FAIL. |
+| `opencode3 doctor` | Local-only health report that also heals safe local state (log rotation, backups dir, shim copy, originals baseline). `✓`/`!`/`✗` lines; healed fixes print `↻`; nonzero exit only on FAIL. `--heal` accepted (healing is the default). |
 | `opencode3 version` | Wrapper version + native client version. |
 | `opencode3 selftest` | Downloads latest to a staging folder, verifies hash + `--version`, deletes staging. Install untouched. |
 | `opencode3 install-shim` | Copies this binary into the bin directory as `opencode3` so it lands on your PATH. |
