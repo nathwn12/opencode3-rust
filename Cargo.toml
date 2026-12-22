@@ -1,6 +1,6 @@
 [package]
 name = "opencode3-wrapper"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Native launcher and self-updater for the OpenCode native client (cli-rs), with a plugin TUI compat layer"
 license = "MIT"
@@ -21,4 +21,4 @@ semver = "1"
 serde_json = "1"
 sha2 = "0.10"
 tar = "0.4"
-ureq = "2"
+ureq = "3"

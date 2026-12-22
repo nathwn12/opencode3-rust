@@ -14,6 +14,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RELEASES_API: &str = "https://api.github.com/repos/anomalyco/opencode/releases?per_page=100";
+const RELEASES_MAX_PAGES: u32 = 10;
+
+fn releases_page_url(page: u32) -> String {
+    format!("{}&page={}", RELEASES_API, page)
+}
 fn home_dir() -> PathBuf {
     for key in ["HOME", "USERPROFILE"] {
         if let Some(v) = env::var_os(key) {
@@ -121,6 +126,39 @@ impl Paths {
     }
 }
 
+fn rpt_pass(msg: &str) -> String {
+    format!("\u{2713} PASS   {}", msg)
+}
+
+fn rpt_warn(msg: &str) -> String {
+    format!("! WARN   {}", msg)
+}
+
+fn rpt_fail(msg: &str) -> String {
+    format!("\u{2717} FAIL   {}", msg)
+}
+
+fn rpt_healed(msg: &str) -> String {
+    format!("\u{21bb} HEALED {}", msg)
+}
+
+fn polish_line(line: &str) -> String {
+    if let Some(rest) = line.strip_prefix("PASS ") {
+        return rpt_pass(rest);
+    }
+    if let Some(rest) = line.strip_prefix("WARN ") {
+        return rpt_warn(rest);
+    }
+    if let Some(rest) = line.strip_prefix("FAIL ") {
+        return rpt_fail(rest);
+    }
+    line.to_string()
+}
+
+fn field_row(label: &str, width: usize, value: &str) -> String {
+    format!("{label:<width$}{value}")
+}
+
 fn env_or(key: &str, default: PathBuf) -> PathBuf {
     match env::var_os(key) {
         Some(v) if !v.is_empty() => PathBuf::from(v),
@@ -149,15 +187,16 @@ fn ensure_state(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-fn rotate_log_if_needed(paths: &Paths) {
+fn rotate_log_if_needed(paths: &Paths) -> bool {
     let log = paths.log_file();
     if let Ok(meta) = fs::metadata(&log) {
         if meta.len() > 2_000_000 {
             let old = paths.state_dir.join("wrapper.log.old");
             let _ = fs::remove_file(&old);
-            let _ = fs::rename(&log, &old);
+            return fs::rename(&log, &old).is_ok();
         }
     }
+    false
 }
 
 fn log_file_only(paths: &Paths, msg: &str) {
@@ -238,35 +277,10 @@ fn asset_filename(version: &str) -> String {
 }
 
 fn pick_asset_name(names: &[String], version: &str) -> Option<String> {
+    // 1:1 with upstream: only the exact platform asset ships. A near-miss
+    // (baseline build, other arch) is a different binary — never substitute.
     let exact = asset_filename(version);
-    if names.iter().any(|n| n == &exact) {
-        return Some(exact);
-    }
-    let os_token = if cfg!(target_os = "windows") {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "darwin"
-    } else if cfg!(target_os = "linux") {
-        "linux"
-    } else {
-        return None;
-    };
-    let arch_token = if cfg!(target_arch = "aarch64") {
-        "aarch64"
-    } else if cfg!(target_arch = "x86_64") {
-        "x86_64"
-    } else {
-        return None;
-    };
-    names
-        .iter()
-        .find(|n| {
-            n.contains(&format!("-{}", version))
-                && n.contains(os_token)
-                && n.contains(arch_token)
-                && n.ends_with(".tar.gz")
-        })
-        .cloned()
+    names.iter().find(|n| *n == &exact).cloned()
 }
 
 fn is_stale(last_unix: Option<i64>, now: i64) -> bool {
@@ -298,20 +312,23 @@ fn hash_hex_bytes(data: &[u8]) -> String {
 }
 
 fn http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(30))
-        .timeout_read(Duration::from_secs(180))
-        .timeout_write(Duration::from_secs(60))
-        .build()
+    let config = ureq::config::Config::builder()
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(180)))
+        .build();
+    ureq::Agent::new_with_config(config)
 }
 
 fn http_get_string(url: &str) -> Result<String> {
-    let resp = http_agent()
+    let mut resp = http_agent()
         .get(url)
-        .set("User-Agent", "opencode3-wrapper")
+        .header("User-Agent", "opencode3-wrapper")
         .call()
         .with_context(|| format!("GET {}", url))?;
-    let text = resp.into_string().with_context(|| format!("read body {}", url))?;
+    let text = resp
+        .body_mut()
+        .read_to_string()
+        .with_context(|| format!("read body {}", url))?;
     Ok(text)
 }
 
@@ -319,12 +336,12 @@ fn http_download(url: &str, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    let resp = http_agent()
+    let mut resp = http_agent()
         .get(url)
-        .set("User-Agent", "opencode3-wrapper")
+        .header("User-Agent", "opencode3-wrapper")
         .call()
         .with_context(|| format!("GET {}", url))?;
-    let mut reader = resp.into_reader();
+    let mut reader = resp.body_mut().as_reader();
     let mut file = File::create(dest).with_context(|| format!("create {}", dest.display()))?;
     std::io::copy(&mut reader, &mut file).with_context(|| format!("download {}", url))?;
     file.sync_all().ok();
@@ -342,11 +359,26 @@ struct ReleaseInfo {
 }
 
 fn fetch_latest() -> Result<ReleaseInfo> {
-    let body = http_get_string(RELEASES_API)?;
-    let value: Value = serde_json::from_str(&body).context("parse releases json")?;
-    let arr = value.as_array().context("releases json is not an array")?;
+    // Upstream ships frequent non-cli-rs releases, so cli-rs tags can fall
+    // off the first API page. Walk pages (newest first) until a short page
+    // ends the list, capped so a healthy API never loops unbounded.
+    let mut all_items: Vec<Value> = Vec::new();
+    for page in 1..=RELEASES_MAX_PAGES {
+        let url = releases_page_url(page);
+        let body = http_get_string(&url)?;
+        let value: Value = serde_json::from_str(&body).context("parse releases json")?;
+        let arr = value
+            .as_array()
+            .context("releases json is not an array")?
+            .clone();
+        let page_len = arr.len();
+        all_items.extend(arr);
+        if page_len < 100 {
+            break;
+        }
+    }
     let mut tags: Vec<String> = Vec::new();
-    for item in arr {
+    for item in &all_items {
         if let Some(tag) = item.get("tag_name").and_then(|v| v.as_str()) {
             tags.push(tag.to_string());
         }
@@ -354,7 +386,7 @@ fn fetch_latest() -> Result<ReleaseInfo> {
     let (version_str, version) =
         select_latest(&tags).ok_or_else(|| anyhow!("no cli-rs-v release in API response"))?;
     let wanted_tag = format!("cli-rs-v{}", version_str);
-    let release = arr
+    let release = all_items
         .iter()
         .find(|item| item.get("tag_name").and_then(|v| v.as_str()) == Some(wanted_tag.as_str()))
         .ok_or_else(|| anyhow!("release object for {} not found", wanted_tag))?;
@@ -706,6 +738,141 @@ fn originals_lines(paths: &Paths, create_baseline: bool) -> Vec<String> {
     lines
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BaselineAction {
+    Keep,
+    Create,
+    Refresh,
+    Unavailable,
+}
+
+fn baseline_action(
+    current: Option<(&str, &str)>,
+    baseline: Option<(&str, &str)>,
+    baseline_exists: bool,
+) -> BaselineAction {
+    let Some(cur) = current else {
+        return BaselineAction::Unavailable;
+    };
+    match baseline {
+        Some(base) => {
+            if base == cur {
+                BaselineAction::Keep
+            } else {
+                BaselineAction::Refresh
+            }
+        }
+        None => {
+            if baseline_exists {
+                BaselineAction::Refresh
+            } else {
+                BaselineAction::Create
+            }
+        }
+    }
+}
+
+fn write_baseline(paths: &Paths, h1: &str, h2: &str) -> Result<(), String> {
+    let obj = json!({"opencodeHash": h1, "opencode2Hash": h2, "recordedAt": now_rfc3339()});
+    fs::write(
+        paths.baseline_file(),
+        serde_json::to_string_pretty(&obj).unwrap_or_default(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn heal_originals_baseline_lines(paths: &Paths) -> Vec<String> {
+    let h1 = hash_file(&paths.original_exe()).ok();
+    let h2 = hash_file(&paths.original2_exe()).ok();
+    let current = match (&h1, &h2) {
+        (Some(a), Some(b)) => Some((a.as_str(), b.as_str())),
+        _ => None,
+    };
+    let bp = paths.baseline_file();
+    let exists = bp.exists();
+    let parsed: Option<(String, String)> = if exists {
+        fs::read_to_string(&bp)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .map(|v| {
+                (
+                    v.get("opencodeHash")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    v.get("opencode2Hash")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+    } else {
+        None
+    };
+    let baseline_ref = parsed.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+    let action = baseline_action(current, baseline_ref, exists);
+    match action {
+        BaselineAction::Keep | BaselineAction::Unavailable => Vec::new(),
+        BaselineAction::Create | BaselineAction::Refresh => {
+            let Some((a, b)) = current else {
+                return Vec::new();
+            };
+            match write_baseline(paths, a, b) {
+                Ok(()) => vec![rpt_healed(&format!(
+                    "originals baseline {}: {}",
+                    if action == BaselineAction::Create {
+                        "created"
+                    } else {
+                        "refreshed after mismatch"
+                    },
+                    bp.display()
+                ))],
+                Err(e) => vec![rpt_warn(&format!("originals baseline heal failed: {}", e))],
+            }
+        }
+    }
+}
+
+fn heal_shim_lines(paths: &Paths) -> Vec<String> {
+    if paths.shim_exe().exists() {
+        return Vec::new();
+    }
+    let src = match env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return Vec::new(),
+    };
+    if src == paths.shim_exe() {
+        return Vec::new();
+    }
+    if let Some(parent) = paths.shim_exe().parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            return vec![rpt_warn(&format!(
+                "shim heal failed (create {}): {}",
+                parent.display(),
+                e
+            ))];
+        }
+    }
+    match fs::copy(&src, paths.shim_exe()) {
+        Ok(_) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(
+                    paths.shim_exe(),
+                    fs::Permissions::from_mode(0o755),
+                );
+            }
+            vec![rpt_healed(&format!(
+                "shim installed: {} -> {}",
+                src.display(),
+                paths.shim_exe().display()
+            ))]
+        }
+        Err(e) => vec![rpt_warn(&format!("shim heal failed: {}", e))],
+    }
+}
+
 fn shim_lines(paths: &Paths) -> Vec<String> {
     let mut lines = Vec::new();
     if paths.shim_exe().exists() {
@@ -865,7 +1032,7 @@ fn download_and_verify(rel: &ReleaseInfo, staging_base: &Path) -> Result<String>
     Ok(hash)
 }
 
-fn maintain_inner(paths: &Paths) -> i32 {
+fn maintain_inner(paths: &Paths, prefetched: Option<ReleaseInfo>) -> i32 {
     for line in originals_lines(paths, true) {
         log_line(paths, &line);
     }
@@ -875,12 +1042,15 @@ fn maintain_inner(paths: &Paths) -> i32 {
         .as_ref()
         .map(|v| format!("v{}", v))
         .unwrap_or_else(|| "none".to_string());
-    let rel = match fetch_latest() {
-        Ok(r) => r,
-        Err(e) => {
-            log_line(paths, &format!("ERROR maintain fetch latest failed: {}", e));
-            return 1;
-        }
+    let rel = match prefetched {
+        Some(r) => r,
+        None => match fetch_latest() {
+            Ok(r) => r,
+            Err(e) => {
+                log_line(paths, &format!("ERROR maintain fetch latest failed: {}", e));
+                return 1;
+            }
+        },
     };
     log_line(
         paths,
@@ -1041,14 +1211,14 @@ fn maintain_inner(paths: &Paths) -> i32 {
     0
 }
 
-fn do_maintain(paths: &Paths) -> i32 {
+fn run_maintain(paths: &Paths, prefetched: Option<ReleaseInfo>) -> i32 {
     if let Err(e) = ensure_state(paths) {
         eprintln!("ERROR {}", e);
         return 1;
     }
     match acquire_lock(paths) {
         Ok(true) => {
-            let code = maintain_inner(paths);
+            let code = maintain_inner(paths, prefetched);
             release_lock(paths);
             code
         }
@@ -1063,50 +1233,115 @@ fn do_maintain(paths: &Paths) -> i32 {
     }
 }
 
+fn do_maintain(paths: &Paths) -> i32 {
+    run_maintain(paths, None)
+}
+
+fn do_update(paths: &Paths, extra: &[String]) -> i32 {
+    if !extra.is_empty() {
+        eprintln!("usage: opencode3 update");
+        return 2;
+    }
+    println!("opencode3 update");
+    println!();
+    let before = installed_version(paths);
+    let rel = match fetch_latest() {
+        Ok(r) => r,
+        Err(e) => {
+            println!("{}", rpt_fail(&format!("fetch latest failed: {}", e)));
+            return 1;
+        }
+    };
+    let before_label = match &before {
+        Some(v) => format!("v{}", v),
+        None => "none".to_string(),
+    };
+    println!("{}", field_row("installed:", 12, &before_label));
+    println!("{}", field_row("latest:", 12, &format!("v{}", rel.version_str)));
+    println!("{}", field_row("asset:", 12, &rel.asset_name));
+    println!();
+    if native_running() {
+        println!(
+            "{}",
+            rpt_warn("deferred: opencode-native is running; close it and re-run opencode3 update")
+        );
+        return 0;
+    }
+    let code = run_maintain(paths, Some(rel));
+    if code != 0 {
+        println!(
+            "{}",
+            rpt_fail(&format!(
+                "update failed; see {}",
+                paths.log_file().display()
+            ))
+        );
+        return code;
+    }
+    let after = installed_version(paths);
+    match (&before, &after) {
+        (Some(b), Some(a)) if b == a => {
+            println!("{}", rpt_pass(&format!("up to date: v{}", a)))
+        }
+        (Some(b), Some(a)) => {
+            println!("{}", rpt_pass(&format!("updated: v{} -> v{}", b, a)))
+        }
+        (None, Some(a)) => println!("{}", rpt_pass(&format!("installed: v{}", a))),
+        _ => println!(
+            "{}",
+            rpt_warn("update finished but native version is unavailable")
+        ),
+    }
+    0
+}
+
 fn do_check(paths: &Paths) -> i32 {
     if let Err(e) = ensure_state(paths) {
         eprintln!("ERROR {}", e);
         return 1;
     }
-    println!("install_dir: {}", paths.install_dir.display());
-    println!("state_dir: {}", paths.state_dir.display());
-    println!("backups_dir: {}", paths.backups_dir.display());
-    println!("bin_dir: {}", paths.bin_dir.display());
+    println!("opencode3 check");
+    println!();
+    println!("{}", field_row("install_dir:", 12, &paths.install_dir.display().to_string()));
+    println!("{}", field_row("state_dir:", 12, &paths.state_dir.display().to_string()));
+    println!("{}", field_row("backups_dir:", 12, &paths.backups_dir.display().to_string()));
+    println!("{}", field_row("bin_dir:", 12, &paths.bin_dir.display().to_string()));
     let installed = installed_version(paths);
     let runnable = native_runnable(paths);
     match &installed {
-        Some(v) => println!("installed: v{} runnable={}", v, runnable),
-        None => println!("installed: none runnable={}", runnable),
+        Some(v) => println!("{}", field_row("installed:", 12, &format!("v{} runnable={}", v, runnable))),
+        None => println!("{}", field_row("installed:", 12, &format!("none runnable={}", runnable))),
     }
     if paths.bundled_exe().exists() {
-        println!("PASS bundled sibling present: {}", paths.bundled_exe().display());
+        println!("{}", rpt_pass(&format!("bundled sibling present: {}", paths.bundled_exe().display())));
     } else {
-        println!("FAIL bundled sibling missing: {}", paths.bundled_exe().display());
+        println!("{}", rpt_fail(&format!("bundled sibling missing: {}", paths.bundled_exe().display())));
     }
     match fs::read_to_string(paths.bundled_version_file()) {
         Ok(t) => println!("bundled opencode.version: {}", t.trim()),
-        Err(_) => println!("FAIL bundled opencode.version missing: {}", paths.bundled_version_file().display()),
+        Err(_) => println!("{}", rpt_fail(&format!("bundled opencode.version missing: {}", paths.bundled_version_file().display()))),
     }
     for line in bun_lines() {
-        println!("{}", line);
+        println!("{}", polish_line(&line));
     }
     for line in shim_lines(paths) {
-        println!("{}", line);
+        println!("{}", polish_line(&line));
     }
     for line in originals_lines(paths, true) {
-        log_line(paths, &line);
+        log_line(paths, &polish_line(&line));
     }
     match fetch_latest() {
         Ok(rel) => {
-            println!("latest: v{} asset={}", rel.version_str, rel.asset_name);
+            println!("{}", field_row("latest:", 12, &format!("v{}", rel.version_str)));
+            println!("{}", field_row("asset:", 12, &rel.asset_name));
             let state = match (&installed, runnable) {
                 (Some(v), true) if *v == rel.version => "UP-TO-DATE",
                 (Some(_), _) => "UPDATE AVAILABLE",
                 (None, _) => "NOT INSTALLED",
             };
-            println!("status: {}", state);
+            println!("{}", field_row("status:", 12, state));
             if let Err(e) = stamp_last_check(paths) {
-                println!("WARN stamp last-check failed: {}", e);
+                println!("{}", rpt_warn(&format!("stamp last-check failed: {}", e)));
                 return 1;
             }
             log_line(
@@ -1124,104 +1359,163 @@ fn do_check(paths: &Paths) -> i32 {
             0
         }
         Err(e) => {
-            println!("FAIL fetch latest failed: {}", e);
+            println!("{}", field_row("latest:", 12, "unavailable"));
+            println!("{}", rpt_fail(&format!("fetch latest failed: {}", e)));
             log_line(paths, &format!("ERROR check fetch latest failed: {}", e));
             1
         }
     }
 }
 
-fn do_doctor(paths: &Paths) -> i32 {
+fn do_doctor(paths: &Paths, extra: &[String]) -> i32 {
+    for arg in extra {
+        if arg != "--heal" {
+            eprintln!("usage: opencode3 doctor [--heal]");
+            return 2;
+        }
+    }
+    let rotated = rotate_log_if_needed(paths);
     let _ = ensure_state(paths);
     let _ = OpenOptions::new().create(true).append(true).open(paths.log_file());
     let mut fails: i32 = 0;
-    println!("install_dir: {}", paths.install_dir.display());
-    println!("state_dir: {}", paths.state_dir.display());
-    println!("backups_dir: {}", paths.backups_dir.display());
-    println!("bin_dir: {}", paths.bin_dir.display());
-    println!("log_file: {}", paths.log_file().display());
-    println!("baseline_file: {}", paths.baseline_file().display());
-    println!("last_check_file: {}", paths.last_check_file().display());
+    let mut healed: i32 = 0;
+    println!("opencode3 doctor");
+    println!();
+    println!("{}", field_row("install_dir:", 16, &paths.install_dir.display().to_string()));
+    println!("{}", field_row("state_dir:", 16, &paths.state_dir.display().to_string()));
+    println!("{}", field_row("backups_dir:", 16, &paths.backups_dir.display().to_string()));
+    println!("{}", field_row("bin_dir:", 16, &paths.bin_dir.display().to_string()));
+    println!("{}", field_row("log_file:", 16, &paths.log_file().display().to_string()));
+    println!("{}", field_row("baseline_file:", 16, &paths.baseline_file().display().to_string()));
+    println!("{}", field_row("last_check_file:", 16, &paths.last_check_file().display().to_string()));
+    println!();
+    if rotated {
+        println!("{}", rpt_healed("log rotated: wrapper.log -> wrapper.log.old"));
+        healed += 1;
+    }
     if paths.install_dir.exists() {
-        println!("PASS install dir exists");
+        println!("{}", rpt_pass("install dir exists"));
     } else {
-        println!("FAIL install dir missing: {}", paths.install_dir.display());
+        println!("{}", rpt_fail(&format!("install dir missing: {}", paths.install_dir.display())));
         fails += 1;
     }
     let exe = paths.native_exe();
     if exe.exists() {
-        println!("PASS native exe present: {}", exe.display());
+        println!("{}", rpt_pass(&format!("native exe present: {}", exe.display())));
         match run_version(&exe) {
-            Some((v, raw)) => println!("PASS native --version exit0: v{} ({})", v, raw.replace('\n', " ")),
+            Some((v, raw)) => println!("{}", rpt_pass(&format!("native --version exit0: v{} ({})", v, raw.replace('\n', " ")))),
             None => {
-                println!("FAIL native --version failed or unparseable");
+                println!("{}", rpt_fail("native --version failed or unparseable"));
                 fails += 1;
             }
         }
     } else {
-        println!("FAIL native exe missing: {}", exe.display());
+        println!("{}", rpt_fail(&format!("native exe missing: {}", exe.display())));
+        println!("{}", rpt_warn("hint: run `opencode3 update` to install the latest upstream client"));
         fails += 1;
     }
     if paths.bundled_exe().exists() {
-        println!("PASS bundled sibling opencode.exe present: {}", paths.bundled_exe().display());
+        println!("{}", rpt_pass(&format!("bundled sibling opencode.exe present: {}", paths.bundled_exe().display())));
     } else {
-        println!("FAIL bundled sibling opencode.exe missing: {}", paths.bundled_exe().display());
+        println!("{}", rpt_fail(&format!("bundled sibling opencode.exe missing: {}", paths.bundled_exe().display())));
+        println!("{}", rpt_warn("hint: run `opencode3 update` to restore the bundled sibling with the native client"));
         fails += 1;
     }
     match fs::read_to_string(paths.bundled_version_file()) {
-        Ok(t) => println!("PASS bundled opencode.version present: {}", t.trim()),
+        Ok(t) => println!("{}", rpt_pass(&format!("bundled opencode.version present: {}", t.trim()))),
         Err(_) => {
-            println!("FAIL bundled opencode.version missing: {}", paths.bundled_version_file().display());
+            println!("{}", rpt_fail(&format!("bundled opencode.version missing: {}", paths.bundled_version_file().display())));
             fails += 1;
         }
     }
     for line in bun_lines() {
+        println!("{}", polish_line(&line));
+    }
+    for line in heal_shim_lines(paths) {
+        if line.starts_with('\u{21bb}') {
+            healed += 1;
+        }
         println!("{}", line);
     }
     for line in shim_lines(paths) {
+        println!("{}", polish_line(&line));
+    }
+    for line in heal_originals_baseline_lines(paths) {
+        if line.starts_with('\u{21bb}') {
+            healed += 1;
+        }
         println!("{}", line);
     }
     for line in originals_lines(paths, false) {
-        println!("{}", line);
+        println!("{}", polish_line(&line));
     }
     if paths.state_dir.exists() {
-        println!("PASS state dir exists: {}", paths.state_dir.display());
+        println!("{}", rpt_pass(&format!("state dir exists: {}", paths.state_dir.display())));
     } else {
-        println!("WARN state dir missing: {}", paths.state_dir.display());
+        println!("{}", rpt_warn(&format!("state dir missing: {}", paths.state_dir.display())));
     }
     if paths.log_file().exists() {
-        println!("PASS log file exists: {}", paths.log_file().display());
+        println!("{}", rpt_pass(&format!("log file exists: {}", paths.log_file().display())));
     } else {
-        println!("WARN log file missing: {}", paths.log_file().display());
+        println!("{}", rpt_warn(&format!("log file missing: {}", paths.log_file().display())));
     }
     if paths.backups_dir.exists() {
-        println!("PASS backups dir exists: {}", paths.backups_dir.display());
+        println!("{}", rpt_pass("backups dir exists"));
     } else {
-        println!("WARN backups dir absent: {}", paths.backups_dir.display());
+        match fs::create_dir_all(&paths.backups_dir) {
+            Ok(()) => {
+                println!("{}", rpt_healed(&format!("backups dir created: {}", paths.backups_dir.display())));
+                healed += 1;
+            }
+            Err(e) => println!("{}", rpt_warn(&format!("backups dir absent: {} ({})", paths.backups_dir.display(), e))),
+        }
     }
     for line in plugin_doctor_lines(paths) {
-        println!("{}", line);
+        println!("{}", polish_line(&line));
     }
-    if fails > 0 {
-        println!("doctor: FAIL ({} failures)", fails);
-        1
+    println!();
+    let summary = if fails > 0 {
+        if healed > 0 {
+            format!(
+                "doctor: FAIL ({} failure{}, {} healed)",
+                fails,
+                if fails == 1 { "" } else { "s" },
+                healed
+            )
+        } else {
+            format!(
+                "doctor: FAIL ({} failure{})",
+                fails,
+                if fails == 1 { "" } else { "s" }
+            )
+        }
+    } else if healed > 0 {
+        format!("doctor: PASS ({} healed, warnings allowed)", healed)
     } else {
-        println!("doctor: PASS (warnings allowed)");
-        0
-    }
+        "doctor: PASS (warnings allowed)".to_string()
+    };
+    log_line(paths, &summary);
+    if fails > 0 { 1 } else { 0 }
 }
 
 fn do_version(paths: &Paths) -> i32 {
-    println!("opencode3-wrapper v{}", env!("CARGO_PKG_VERSION"));
-    let exe = paths.native_exe();
-    if exe.exists() {
-        match run_version(&exe) {
-            Some((v, _)) => println!("opencode-native v{}", v),
-            None => println!("opencode-native: present but --version not runnable"),
+    println!(
+        "{}",
+        field_row(
+            "opencode3-wrapper",
+            18,
+            &format!("v{}", env!("CARGO_PKG_VERSION"))
+        )
+    );
+    let value = match installed_version(paths) {
+        Some(v) if native_runnable(paths) => format!("v{}", v),
+        Some(_) => "present but --version not runnable".to_string(),
+        None if paths.native_exe().exists() => {
+            "present but --version not runnable".to_string()
         }
-    } else {
-        println!("opencode-native: missing ({})", exe.display());
-    }
+        None => format!("missing ({})", paths.native_exe().display()),
+    };
+    println!("{}", field_row("opencode-native", 18, &value));
     0
 }
 
@@ -2362,8 +2656,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let code: i32 = match args.first().map(|s| s.as_str()) {
         Some("maintain") => do_maintain(&paths),
+        Some("update") => do_update(&paths, &args[1..]),
         Some("check") => do_check(&paths),
-        Some("doctor") => do_doctor(&paths),
+        Some("doctor") => do_doctor(&paths, &args[1..]),
         Some("version") => do_version(&paths),
         Some("selftest") => do_selftest(&paths),
         Some("compat") => do_compat(&paths, &args[1..]),
@@ -2465,6 +2760,54 @@ mod tests {
         .collect();
         let picked = pick_asset_name(&names, "0.1.0").unwrap();
         assert_eq!(picked, asset_filename("0.1.0"));
+    }
+
+    #[test]
+    fn pick_asset_exact_only_rejects_fallback() {
+        #[cfg(windows)]
+        let fake = "opencode-native-0.1.0-windows-x86_64-baseline.tar.gz";
+        #[cfg(target_os = "macos")]
+        let fake = "opencode-native-0.1.0-darwin-x86_64-baseline.tar.gz";
+        #[cfg(target_os = "linux")]
+        let fake = "opencode-native-0.1.0-linux-x86_64-baseline.tar.gz";
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        let fake = "opencode-native-0.1.0-other.tar.gz";
+        assert_ne!(fake, asset_filename("0.1.0"));
+        assert!(pick_asset_name(&[fake.to_string()], "0.1.0").is_none());
+    }
+
+    #[test]
+    fn releases_page_url_includes_page_param() {
+        assert!(releases_page_url(1).contains("per_page=100"));
+        assert!(releases_page_url(1).contains("page=1"));
+        assert!(releases_page_url(3).contains("page=3"));
+    }
+
+    #[test]
+    fn baseline_action_cases() {
+        use BaselineAction::*;
+        assert_eq!(baseline_action(Some(("a", "b")), Some(("a", "b")), true), Keep);
+        assert_eq!(baseline_action(Some(("a", "b")), Some(("a", "x")), true), Refresh);
+        assert_eq!(baseline_action(Some(("a", "b")), None, false), Create);
+        assert_eq!(baseline_action(Some(("a", "b")), None, true), Refresh);
+        assert_eq!(baseline_action(None, Some(("a", "b")), true), Unavailable);
+        assert_eq!(baseline_action(None, None, false), Unavailable);
+    }
+
+    #[test]
+    fn polish_line_maps_status_prefixes() {
+        assert_eq!(polish_line("PASS hello"), "\u{2713} PASS   hello");
+        assert_eq!(polish_line("WARN hello"), "! WARN   hello");
+        assert_eq!(polish_line("FAIL hello"), "\u{2717} FAIL   hello");
+        assert_eq!(polish_line("PASS without trailing"), "\u{2713} PASS   without trailing");
+        assert_eq!(polish_line("plugins scan: has-tui=2"), "plugins scan: has-tui=2");
+        assert_eq!(polish_line("PASS"), "PASS");
+    }
+
+    #[test]
+    fn field_row_alignment() {
+        assert_eq!(field_row("bin_dir:", 12, "x"), "bin_dir:    x");
+        assert_eq!(field_row("last_check_file:", 16, "y"), "last_check_file:y");
     }
 
     #[test]
