@@ -251,22 +251,37 @@ fn select_latest(tags: &[String]) -> Option<(String, semver::Version)> {
     best
 }
 
-fn platform_triple() -> Option<&'static str> {
-    if cfg!(target_os = "windows") && cfg!(target_arch = "x86_64") {
-        Some("x86_64-pc-windows-msvc")
-    } else if cfg!(target_os = "windows") && cfg!(target_arch = "aarch64") {
-        Some("aarch64-pc-windows-msvc")
-    } else if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
-        Some("x86_64-unknown-linux-gnu")
-    } else if cfg!(target_os = "linux") && cfg!(target_arch = "aarch64") {
-        Some("aarch64-unknown-linux-gnu")
-    } else if cfg!(target_os = "macos") && cfg!(target_arch = "x86_64") {
-        Some("x86_64-apple-darwin")
-    } else if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
-        Some("aarch64-apple-darwin")
-    } else {
-        None
+fn triple_for(os: &str, arch: &str, linux_abi: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("windows", "x86_64") => Some("x86_64-pc-windows-msvc"),
+        ("windows", "aarch64") => Some("aarch64-pc-windows-msvc"),
+        ("linux", "x86_64") => {
+            if linux_abi == "musl" {
+                Some("x86_64-unknown-linux-musl")
+            } else {
+                Some("x86_64-unknown-linux-gnu")
+            }
+        }
+        ("linux", "aarch64") => {
+            if linux_abi == "musl" {
+                Some("aarch64-unknown-linux-musl")
+            } else {
+                Some("aarch64-unknown-linux-gnu")
+            }
+        }
+        ("macos", "x86_64") => Some("x86_64-apple-darwin"),
+        ("macos", "aarch64") => Some("aarch64-apple-darwin"),
+        _ => None,
     }
+}
+
+fn platform_triple() -> Option<&'static str> {
+    let linux_abi = if cfg!(target_env = "musl") {
+        "musl"
+    } else {
+        "gnu"
+    };
+    triple_for(std::env::consts::OS, std::env::consts::ARCH, linux_abi)
 }
 
 fn asset_filename(version: &str) -> String {
@@ -301,14 +316,22 @@ fn hash_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect())
 }
 
 #[cfg(test)]
 fn hash_hex_bytes(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
-    format!("{:x}", hasher.finalize())
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
 }
 
 fn http_agent() -> ureq::Agent {
@@ -319,12 +342,46 @@ fn http_agent() -> ureq::Agent {
     ureq::Agent::new_with_config(config)
 }
 
+fn github_token_from(primary: Option<String>, secondary: Option<String>) -> Option<String> {
+    [primary, secondary]
+        .into_iter()
+        .flatten()
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty())
+}
+
+fn github_token() -> Option<String> {
+    github_token_from(env::var("GITHUB_TOKEN").ok(), env::var("GH_TOKEN").ok())
+}
+
+fn wants_github_auth(url: &str) -> bool {
+    url.starts_with("https://api.github.com/")
+}
+
 fn http_get_string(url: &str) -> Result<String> {
-    let mut resp = http_agent()
-        .get(url)
-        .header("User-Agent", "opencode3-wrapper")
-        .call()
-        .with_context(|| format!("GET {}", url))?;
+    let agent = http_agent();
+    let mut req = agent.get(url).header("User-Agent", "opencode3-wrapper");
+    let mut authenticated = false;
+    if wants_github_auth(url) {
+        if let Some(token) = github_token() {
+            req = req.header("Authorization", format!("Bearer {}", token));
+            authenticated = true;
+        }
+    }
+    let mut resp = match req.call() {
+        Ok(r) => r,
+        Err(e) => {
+            let hint = if wants_github_auth(url)
+                && !authenticated
+                && matches!(e, ureq::Error::StatusCode(403))
+            {
+                " (GitHub API rate limited; set GITHUB_TOKEN or GH_TOKEN to authenticate)"
+            } else {
+                ""
+            };
+            return Err(e).with_context(|| format!("GET {}{}", url, hint));
+        }
+    };
     let text = resp
         .body_mut()
         .read_to_string()
@@ -336,11 +393,14 @@ fn http_download(url: &str, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut resp = http_agent()
-        .get(url)
-        .header("User-Agent", "opencode3-wrapper")
-        .call()
-        .with_context(|| format!("GET {}", url))?;
+    let agent = http_agent();
+    let mut req = agent.get(url).header("User-Agent", "opencode3-wrapper");
+    if wants_github_auth(url) {
+        if let Some(token) = github_token() {
+            req = req.header("Authorization", format!("Bearer {}", token));
+        }
+    }
+    let mut resp = req.call().with_context(|| format!("GET {}", url))?;
     let mut reader = resp.body_mut().as_reader();
     let mut file = File::create(dest).with_context(|| format!("create {}", dest.display()))?;
     std::io::copy(&mut reader, &mut file).with_context(|| format!("download {}", url))?;
@@ -2720,6 +2780,75 @@ mod tests {
         assert!(asset_filename("0.1.0-preview.5").ends_with(".tar.gz"));
         assert!(asset_filename("0.1.0").contains("0.1.0"));
         assert!(platform_triple().is_some());
+    }
+
+    #[test]
+    fn triple_for_upstream_assets() {
+        assert_eq!(
+            triple_for("windows", "x86_64", "gnu"),
+            Some("x86_64-pc-windows-msvc")
+        );
+        assert_eq!(
+            triple_for("windows", "aarch64", "gnu"),
+            Some("aarch64-pc-windows-msvc")
+        );
+        assert_eq!(
+            triple_for("linux", "x86_64", "gnu"),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(
+            triple_for("linux", "x86_64", "musl"),
+            Some("x86_64-unknown-linux-musl")
+        );
+        assert_eq!(
+            triple_for("linux", "aarch64", "gnu"),
+            Some("aarch64-unknown-linux-gnu")
+        );
+        assert_eq!(
+            triple_for("linux", "aarch64", "musl"),
+            Some("aarch64-unknown-linux-musl")
+        );
+        assert_eq!(
+            triple_for("macos", "x86_64", "gnu"),
+            Some("x86_64-apple-darwin")
+        );
+        assert_eq!(
+            triple_for("macos", "aarch64", "gnu"),
+            Some("aarch64-apple-darwin")
+        );
+        assert_eq!(triple_for("freebsd", "x86_64", "gnu"), None);
+        assert_eq!(triple_for("windows", "arm64", "gnu"), None);
+    }
+
+    #[test]
+    fn github_token_selection() {
+        assert_eq!(
+            github_token_from(Some(" a ".into()), Some("b".into())).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            github_token_from(Some("  ".into()), Some("b".into())).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            github_token_from(None, Some(" tok ".into())).as_deref(),
+            Some("tok")
+        );
+        assert_eq!(github_token_from(Some(String::new()), None), None);
+        assert_eq!(github_token_from(None, None), None);
+    }
+
+    #[test]
+    fn github_auth_only_for_api_host() {
+        assert!(wants_github_auth(
+            "https://api.github.com/repos/anomalyco/opencode/releases?per_page=100&page=1"
+        ));
+        assert!(!wants_github_auth(
+            "https://github.com/anomalyco/opencode/releases/download/cli-rs-v0.1.0-preview.9/opencode-native-0.1.0-preview.9-x86_64-pc-windows-msvc.tar.gz"
+        ));
+        assert!(!wants_github_auth(
+            "https://objects.githubusercontent.com/asset"
+        ));
     }
 
     #[test]
