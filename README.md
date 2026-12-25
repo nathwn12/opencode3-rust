@@ -38,7 +38,7 @@ Point the wrapper at it instead of downloading: set `OPENCODE3_INSTALL_DIR` to t
 
 ## Modes
 
-The first argument selects the mode. Any other first argument is passed through to the native client with all remaining arguments.
+The first argument selects the mode. Any other first argument is passed through to the native client with all remaining arguments. Wrapper modes reject unexpected extra arguments with exit `2`.
 
 | Invocation | Behavior |
 | --- | --- |
@@ -52,7 +52,7 @@ The first argument selects the mode. Any other first argument is passed through 
 | `opencode3 install-shim` | Copies this binary into the bin directory as `opencode3` so it lands on your PATH. |
 | `opencode3 compat [--check]` | Plugin TUI compat layer (below). Explicit only; `maintain` never applies it. |
 
-Exit codes: `0` ok / up-to-date / deferred, `1` failure. `doctor` is nonzero only on FAIL; `compat` misuse exits `2`.
+Exit codes: `0` ok / up-to-date / deferred, `1` failure, `2` usage error (unexpected arguments to a wrapper mode, `compat` misuse). `doctor` is nonzero only on FAIL.
 
 ## How maintain works
 
@@ -84,7 +84,7 @@ opencode3 compat --stub    # force legacy missing-TUI stub generation
 | `SCRIPT-OK / SCRIPT-INVALID` | `plugin.toml` contract 2.x script plugin, validated by running `opencode-native plugin check <dir>` (upstream's own compile/type check). Invalid lines quote upstream's first error line. |
 | `NATIVE-SKIPPED` | Directory ships `plugin.so/.dylib/.dll`. Upstream does not load native libraries; reported, never stubbed. |
 | `SERVER-ONLY` | Plugin-like directory with no TUI entry. On natives ≥ `0.1.0-preview.6` the upstream loader handles these cleanly (verified experimentally), so nothing is written. On older natives `compat` still generates the inert stub as before; `--stub` forces that legacy behavior on any version. |
-| `SKIP-NOT-PLUGIN` | Hidden entries, `node_modules`, layouts with no plugin markers. |
+| `SKIP-NOT-PLUGIN` | Hidden entries, `node_modules`, layouts with no plugin markers, symlinked plugin directories (not followed). |
 | `CONFIGURED-*` | Plugins listed in `opencode.jsonc` / `cli.json`, classified from the installed package cache: `HAS-TUI`, `SERVER-ONLY`, or `NOT-FOUND`. |
 
 Rules that never change: an existing `tui.*` is never overwritten; unknown compat arguments exit `2` with zero writes; `maintain` never applies compat (writes reload both hosts, so it stays an explicit operator action); project `.opencode/plugins` directories are never written (that would flip upstream approval hashes) — the scan covers the global plugins directory only.
