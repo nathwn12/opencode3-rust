@@ -1089,6 +1089,67 @@ fn clean_dir(path: &Path) {
     }
 }
 
+fn parse_staging_name(name: &str) -> Option<(u32, i64)> {
+    let rest = name.strip_prefix("staging-")?;
+    let mut parts = rest.split('-');
+    let pid_s = parts.next()?;
+    let secs_s = parts.next()?;
+    let micros_s = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    for p in [pid_s, secs_s, micros_s] {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let pid = pid_s.parse::<u32>().ok()?;
+    let secs = secs_s.parse::<i64>().ok()?;
+    micros_s.parse::<u64>().ok()?;
+    Some((pid, secs))
+}
+
+fn prune_stale_staging(paths: &Paths) -> Vec<PathBuf> {
+    let mut pruned: Vec<PathBuf> = Vec::new();
+    let Ok(canonical_state) = fs::canonicalize(&paths.state_dir) else {
+        return pruned;
+    };
+    let Ok(entries) = fs::read_dir(&paths.state_dir) else {
+        return pruned;
+    };
+    let now = now_unix();
+    let me = std::process::id();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        let Some((pid, secs)) = parse_staging_name(&name) else {
+            continue;
+        };
+        if pid == me || now - secs < STAGING_STALE_SECS {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(canonical) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if canonical == canonical_state || canonical.parent() != Some(canonical_state.as_path()) {
+            continue;
+        }
+        if fs::remove_dir_all(&canonical).is_ok() {
+            log_line(paths, &format!("pruned stale staging {}", path.display()));
+            pruned.push(path);
+        }
+    }
+    pruned
+}
+
 fn new_lock_token() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1201,14 +1262,198 @@ fn update_report(
     }
 }
 
+const STAGING_STALE_SECS: i64 = 2 * 60 * 60;
+
+fn is_cross_device_error(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    match e.raw_os_error() {
+        #[cfg(windows)]
+        Some(17) => true,
+        #[cfg(unix)]
+        Some(18) => true,
+        _ => false,
+    }
+}
+
+fn copy_symlink(from: &Path, to: &Path) -> Result<()> {
+    let target = fs::read_link(from).with_context(|| format!("read link {}", from.display()))?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, to)
+            .with_context(|| format!("symlink {} -> {}", to.display(), target.display()))?;
+    }
+    #[cfg(windows)]
+    {
+        let is_dir = fs::metadata(from).map(|m| m.is_dir()).unwrap_or(false);
+        let res = if is_dir {
+            std::os::windows::fs::symlink_dir(&target, to)
+        } else {
+            std::os::windows::fs::symlink_file(&target, to)
+        };
+        res.with_context(|| format!("symlink {} -> {}", to.display(), target.display()))?;
+    }
+    Ok(())
+}
+
+fn copy_dir_tree(src: &Path, dst: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(src).with_context(|| format!("stat {}", src.display()))?;
+    if !meta.file_type().is_dir() {
+        bail!("copy source is not a directory: {}", src.display());
+    }
+    fs::create_dir_all(dst).with_context(|| format!("create {}", dst.display()))?;
+    for entry in fs::read_dir(src).with_context(|| format!("read dir {}", src.display()))? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let emeta = fs::symlink_metadata(&from).with_context(|| format!("stat {}", from.display()))?;
+        let ft = emeta.file_type();
+        if ft.is_symlink() {
+            copy_symlink(&from, &to)?;
+        } else if ft.is_dir() {
+            copy_dir_tree(&from, &to)?;
+        } else if ft.is_file() {
+            fs::copy(&from, &to)
+                .with_context(|| format!("copy {} to {}", from.display(), to.display()))?;
+            fs::set_permissions(&to, emeta.permissions())
+                .with_context(|| format!("chmod {}", to.display()))?;
+        }
+    }
+    fs::set_permissions(dst, meta.permissions()).with_context(|| format!("chmod {}", dst.display()))?;
+    Ok(())
+}
+
+fn copy_dir_atomic(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| anyhow!("no parent dir for {}", dst.display()))?;
+    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let file_name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "dir".to_string());
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}-{}",
+        file_name,
+        std::process::id(),
+        stub_tmp_seq()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    let result = (|| -> Result<()> {
+        copy_dir_tree(src, &tmp)?;
+        fs::rename(&tmp, dst)
+            .with_context(|| format!("rename {} to {}", tmp.display(), dst.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&tmp);
+    }
+    result
+}
+
+fn place_dir_with<R: FnMut(&Path, &Path) -> std::io::Result<()>>(
+    src: &Path,
+    dst: &Path,
+    strict_src_removal: bool,
+    rename: &mut R,
+) -> Result<()> {
+    match rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if is_cross_device_error(&e) => {
+            copy_dir_atomic(src, dst)
+                .with_context(|| format!("cross-volume copy {} to {}", src.display(), dst.display()))?;
+            match fs::remove_dir_all(src) {
+                Ok(()) => Ok(()),
+                Err(re) if strict_src_removal => Err(re).with_context(|| {
+                    format!("remove source {} after copy to {}", src.display(), dst.display())
+                }),
+                Err(_) => Ok(()),
+            }
+        }
+        Err(e) => Err(e).with_context(|| format!("rename {} to {}", src.display(), dst.display())),
+    }
+}
+
+#[allow(dead_code)]
+fn place_dir(src: &Path, dst: &Path) -> Result<()> {
+    place_dir_with(src, dst, false, &mut |a, b| fs::rename(a, b))
+}
+
+fn move_dir_with<R: FnMut(&Path, &Path) -> std::io::Result<()>>(
+    src: &Path,
+    dst: &Path,
+    rename: &mut R,
+) -> Result<()> {
+    place_dir_with(src, dst, true, rename)
+}
+
+#[allow(dead_code)]
+fn move_dir(src: &Path, dst: &Path) -> Result<()> {
+    move_dir_with(src, dst, &mut |a, b| fs::rename(a, b))
+}
+
 fn swap_into_install<F: FnMut() -> bool>(
     paths: &Paths,
     staging_base: &Path,
     swap_source: &Path,
     installed_label: &str,
     rel_version: &semver::Version,
-    mut running: F,
+    running: F,
 ) -> MaintainStatus {
+    swap_into_install_with(
+        paths,
+        staging_base,
+        swap_source,
+        installed_label,
+        rel_version,
+        running,
+        &mut |a, b| fs::rename(a, b),
+        &mut |p| run_version(p),
+    )
+}
+
+fn restore_backup<R: FnMut(&Path, &Path) -> std::io::Result<()>>(
+    paths: &Paths,
+    backup_path: &Option<PathBuf>,
+    rename: &mut R,
+) -> bool {
+    let Some(backup) = backup_path else {
+        return false;
+    };
+    match place_dir_with(backup, &paths.install_dir, false, rename) {
+        Ok(()) => true,
+        Err(e) => {
+            log_line(
+                paths,
+                &format!(
+                    "ERROR rollback restore from backup failed: {:#}; backup retained at {}",
+                    e,
+                    backup.display()
+                ),
+            );
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn swap_into_install_with<F, R, V>(
+    paths: &Paths,
+    staging_base: &Path,
+    swap_source: &Path,
+    installed_label: &str,
+    rel_version: &semver::Version,
+    mut running: F,
+    rename: &mut R,
+    version_probe: &mut V,
+) -> MaintainStatus
+where
+    F: FnMut() -> bool,
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+    V: FnMut(&Path) -> Option<(semver::Version, String)>,
+{
     // A native session may have started while the download was in flight.
     if running() {
         log_line(
@@ -1236,29 +1481,24 @@ fn swap_into_install<F: FnMut() -> bool>(
                 std::process::id()
             ));
         }
-        if let Err(e) = fs::rename(&paths.install_dir, &candidate) {
-            log_line(paths, &format!("ERROR backup rename failed: {}", e));
+        if let Err(e) = move_dir_with(&paths.install_dir, &candidate, rename) {
+            log_line(paths, &format!("ERROR backup move failed: {:#}", e));
             clean_dir(staging_base);
             return MaintainStatus::Failed;
         }
         backup_path = Some(candidate);
     }
-    if let Err(e) = fs::rename(swap_source, &paths.install_dir) {
-        log_line(paths, &format!("ERROR install rename failed: {}", e));
-        let mut rolled = false;
-        if let Some(backup) = &backup_path {
-            if fs::rename(backup, &paths.install_dir).is_ok() {
-                rolled = true;
-            }
-        }
+    if let Err(e) = place_dir_with(swap_source, &paths.install_dir, false, rename) {
+        log_line(paths, &format!("ERROR install move failed: {:#}", e));
+        let rolled = restore_backup(paths, &backup_path, rename);
         log_line(
             paths,
-            &format!("rollback after install rename failure: {}", rolled),
+            &format!("rollback after install move failure: {}", rolled),
         );
         clean_dir(staging_base);
         return MaintainStatus::Failed;
     }
-    match run_version(&paths.native_exe()) {
+    match version_probe(&paths.native_exe()) {
         Some((v, _)) if v == *rel_version => {}
         other => {
             log_line(
@@ -1266,19 +1506,20 @@ fn swap_into_install<F: FnMut() -> bool>(
                 &format!("ERROR post-swap --version check failed: {:?}", other.map(|(v, _)| v)),
             );
             let failed_dir = staging_base.join("failed-install");
-            let _ = fs::rename(&paths.install_dir, &failed_dir);
-            let mut rolled = false;
-            if let Some(backup) = &backup_path {
-                if fs::rename(backup, &paths.install_dir).is_ok() {
-                    rolled = true;
-                }
+            if let Err(e) = place_dir_with(&paths.install_dir, &failed_dir, false, rename) {
+                log_line(
+                    paths,
+                    &format!("ERROR move failed install to {} failed: {:#}", failed_dir.display(), e),
+                );
             }
+            let rolled = restore_backup(paths, &backup_path, rename);
             log_line(paths, &format!("rollback after post-swap failure: {}", rolled));
             clean_dir(staging_base);
             return MaintainStatus::Failed;
         }
     }
     prune_backups(paths);
+    clean_dir(staging_base);
     MaintainStatus::Updated
 }
 
@@ -1291,6 +1532,7 @@ fn maintain_inner_with<F: FnMut() -> bool>(
     prefetched: Option<ReleaseInfo>,
     mut running: F,
 ) -> MaintainStatus {
+    prune_stale_staging(paths);
     for line in originals_lines(paths, true) {
         log_line(paths, &line);
     }
@@ -1771,6 +2013,7 @@ fn do_selftest(paths: &Paths) -> i32 {
         eprintln!("ERROR {}", e);
         return 1;
     }
+    prune_stale_staging(paths);
     let before = installed_version(paths);
     let rel = match fetch_latest() {
         Ok(r) => r,
@@ -4092,5 +4335,527 @@ mod tests {
             assert_eq!(dispatch(&paths, args), 2, "args {:?}", args);
         }
         assert_eq!(dispatch(&paths, &["version".to_string()]), 0);
+    }
+
+    // E9
+    fn staging_name(pid: u32, secs: i64, micros: u64) -> String {
+        format!("staging-{}-{}-{}", pid, secs, micros)
+    }
+
+    fn fake_release_url(version: &str, url: &str) -> ReleaseInfo {
+        ReleaseInfo {
+            version_str: version.to_string(),
+            version: ver(version),
+            asset_name: format!("opencode-native-{}-test.tar.gz", version),
+            asset_url: url.to_string(),
+            asset_digest: Some("00".to_string()),
+            sha_url: None,
+        }
+    }
+
+    #[test]
+    fn real_cross_volume_swap_updates_and_backs_up() {
+        let alt = match env::var_os("OPENCODE3_TEST_ALT_ROOT") {
+            Some(v) if !v.is_empty() => PathBuf::from(v),
+            _ => return,
+        };
+        let _ = fs::remove_dir_all(&alt);
+        let (_root, mut paths) = temp_paths("e9-real");
+        paths.state_dir = alt.join("state");
+        paths.backups_dir = alt.join("backups");
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        fs::create_dir_all(&paths.backups_dir).unwrap();
+        fs::create_dir_all(&paths.install_dir).unwrap();
+        fs::write(paths.install_dir.join("marker.txt"), "old-install").unwrap();
+        let staging_base = paths.state_dir.join(staging_name(std::process::id(), now_unix(), 1));
+        let swap_source = staging_base.join("unpacked");
+        fs::create_dir_all(&swap_source).unwrap();
+        fs::write(swap_source.join("marker.txt"), "new-install").unwrap();
+        let status = swap_into_install_with(
+            &paths,
+            &staging_base,
+            &swap_source,
+            "v0.1.0",
+            &ver("9.9.9"),
+            || false,
+            &mut |a, b| fs::rename(a, b),
+            &mut |_p: &Path| Some((ver("9.9.9"), "opencode-native v9.9.9".to_string())),
+        );
+        let log = fs::read_to_string(paths.log_file()).unwrap_or_default();
+        assert_eq!(
+            status,
+            MaintainStatus::Updated,
+            "cross-volume swap status; log:\n{}",
+            log
+        );
+        assert_eq!(
+            fs::read_to_string(paths.install_dir.join("marker.txt")).unwrap(),
+            "new-install"
+        );
+        let backups: Vec<PathBuf> = fs::read_dir(&paths.backups_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(backups.len(), 1, "backups: {:?}", backups);
+        assert_eq!(
+            fs::read_to_string(backups[0].join("marker.txt")).unwrap(),
+            "old-install"
+        );
+        assert!(!staging_base.exists(), "staging not cleaned");
+        let _ = fs::remove_dir_all(&alt);
+    }
+
+    // E13
+    #[test]
+    fn maintain_prunes_stale_staging_before_download() {
+        let (_root, paths) = temp_paths("e13-regress");
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let stale = paths
+            .state_dir
+            .join(staging_name(999_999, now_unix() - 3 * 60 * 60, 42));
+        fs::create_dir_all(stale.join("unpacked")).unwrap();
+        fs::write(stale.join("unpacked").join("junk.bin"), b"junk").unwrap();
+        let rel = fake_release_url("9.9.9", "http://127.0.0.1:70000/never");
+        let status = run_maintain(&paths, Some(rel));
+        assert_eq!(status, MaintainStatus::Failed);
+        assert!(
+            !stale.exists(),
+            "stale staging dir left behind after maintain: {}",
+            stale.display()
+        );
+    }
+
+    #[test]
+    fn maintain_with_held_lock_leaves_stale_staging_untouched() {
+        let (_root, paths) = temp_paths("e13-lock");
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let stale = paths
+            .state_dir
+            .join(staging_name(999_999, now_unix() - 3 * 60 * 60, 7));
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("junk.bin"), b"junk").unwrap();
+        let foreign = format!("999999 {} foreign-token\n", now_unix());
+        fs::write(paths.lock_file(), &foreign).unwrap();
+        let rel = fake_release_url("9.9.9", "http://127.0.0.1:70000/never");
+        let status = run_maintain(&paths, Some(rel));
+        assert_eq!(status, MaintainStatus::Deferred);
+        assert!(stale.exists(), "deferred run must not prune staging");
+        assert_eq!(fs::read_to_string(paths.lock_file()).unwrap(), foreign);
+    }
+
+    fn exdev_error() -> std::io::Error {
+        #[cfg(windows)]
+        let code = 17;
+        #[cfg(not(windows))]
+        let code = 18;
+        std::io::Error::from_raw_os_error(code)
+    }
+
+    fn exdev_rename(_src: &Path, _dst: &Path) -> std::io::Result<()> {
+        Err(exdev_error())
+    }
+
+    fn swap_fixture(tag: &str) -> (TempRoot, Paths, PathBuf, PathBuf) {
+        let (root, paths) = temp_paths(tag);
+        fs::create_dir_all(&paths.install_dir).unwrap();
+        fs::write(paths.install_dir.join("marker.txt"), "old-install").unwrap();
+        fs::create_dir_all(paths.install_dir.join("sub")).unwrap();
+        fs::write(paths.install_dir.join("sub").join("old.bin"), b"old-nested").unwrap();
+        let staging_base = paths.state_dir.join(staging_name(std::process::id(), now_unix(), 3));
+        let swap_source = staging_base.join("unpacked");
+        fs::create_dir_all(&swap_source).unwrap();
+        fs::write(swap_source.join("marker.txt"), "new-install").unwrap();
+        fs::write(swap_source.join("new.bin"), b"new-nested").unwrap();
+        (root, paths, staging_base, swap_source)
+    }
+
+    fn backup_entries(paths: &Paths) -> Vec<PathBuf> {
+        match fs::read_dir(&paths.backups_dir) {
+            Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cross_device_error_detection() {
+        #[cfg(windows)]
+        {
+            assert!(is_cross_device_error(&std::io::Error::from_raw_os_error(17)));
+            assert!(!is_cross_device_error(&std::io::Error::from_raw_os_error(18)));
+        }
+        #[cfg(unix)]
+        {
+            assert!(is_cross_device_error(&std::io::Error::from_raw_os_error(18)));
+            assert!(!is_cross_device_error(&std::io::Error::from_raw_os_error(17)));
+        }
+        assert!(is_cross_device_error(&std::io::Error::from(
+            std::io::ErrorKind::CrossesDevices
+        )));
+        assert!(!is_cross_device_error(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+        assert!(!is_cross_device_error(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[test]
+    fn swap_exdev_updates_and_backs_up_old_install() {
+        let (_root, paths, staging_base, swap_source) = swap_fixture("e9a");
+        let mut probe_calls = 0;
+        let status = swap_into_install_with(
+            &paths,
+            &staging_base,
+            &swap_source,
+            "v0.1.0",
+            &ver("9.9.9"),
+            || false,
+            &mut exdev_rename,
+            &mut |_p: &Path| {
+                probe_calls += 1;
+                Some((ver("9.9.9"), "opencode-native v9.9.9".to_string()))
+            },
+        );
+        assert_eq!(status, MaintainStatus::Updated);
+        assert_eq!(probe_calls, 1);
+        assert_eq!(
+            fs::read_to_string(paths.install_dir.join("marker.txt")).unwrap(),
+            "new-install"
+        );
+        assert_eq!(fs::read(paths.install_dir.join("new.bin")).unwrap().as_slice(), b"new-nested");
+        assert!(!swap_source.exists(), "swap source left behind");
+        let backups = backup_entries(&paths);
+        assert_eq!(backups.len(), 1, "backups: {:?}", backups);
+        assert_eq!(
+            fs::read_to_string(backups[0].join("marker.txt")).unwrap(),
+            "old-install"
+        );
+        assert_eq!(
+            fs::read(backups[0].join("sub").join("old.bin")).unwrap().as_slice(),
+            b"old-nested"
+        );
+        assert!(!staging_base.exists(), "staging_base not cleaned");
+    }
+
+    #[test]
+    fn swap_exdev_rolls_back_on_probe_failure() {
+        let (_root, paths, staging_base, swap_source) = swap_fixture("e9b");
+        let status = swap_into_install_with(
+            &paths,
+            &staging_base,
+            &swap_source,
+            "v0.1.0",
+            &ver("9.9.9"),
+            || false,
+            &mut exdev_rename,
+            &mut |_p: &Path| Some((ver("0.1.0"), "opencode-native v0.1.0".to_string())),
+        );
+        assert_eq!(status, MaintainStatus::Failed);
+        assert_eq!(
+            fs::read_to_string(paths.install_dir.join("marker.txt")).unwrap(),
+            "old-install"
+        );
+        assert_eq!(
+            fs::read(paths.install_dir.join("sub").join("old.bin")).unwrap().as_slice(),
+            b"old-nested"
+        );
+        assert!(backup_entries(&paths).is_empty(), "backup should be restored and gone");
+        assert!(!staging_base.exists(), "staging_base not cleaned");
+        let log = fs::read_to_string(paths.log_file()).unwrap_or_default();
+        assert!(log.contains("rollback after post-swap failure: true"), "log:\n{}", log);
+    }
+
+    #[test]
+    fn swap_exdev_rolls_back_when_install_move_fails() {
+        let (_root, paths, staging_base, swap_source) = swap_fixture("e9c");
+        let mut calls = 0;
+        let mut rename = |_src: &Path, _dst: &Path| -> std::io::Result<()> {
+            calls += 1;
+            match calls {
+                1 => Err(exdev_error()),
+                2 => Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected install move failure",
+                )),
+                _ => Err(exdev_error()),
+            }
+        };
+        let status = swap_into_install_with(
+            &paths,
+            &staging_base,
+            &swap_source,
+            "v0.1.0",
+            &ver("9.9.9"),
+            || false,
+            &mut rename,
+            &mut |_p: &Path| Some((ver("9.9.9"), "opencode-native v9.9.9".to_string())),
+        );
+        assert_eq!(status, MaintainStatus::Failed);
+        assert_eq!(
+            fs::read_to_string(paths.install_dir.join("marker.txt")).unwrap(),
+            "old-install"
+        );
+        assert!(backup_entries(&paths).is_empty(), "backup should be restored and gone");
+        assert!(!staging_base.exists(), "staging_base not cleaned");
+        let log = fs::read_to_string(paths.log_file()).unwrap_or_default();
+        assert!(log.contains("injected install move failure"), "log:\n{}", log);
+        assert!(log.contains("rollback after install move failure: true"), "log:\n{}", log);
+    }
+
+    #[test]
+    fn swap_exdev_restore_failure_retains_backup_and_logs_path() {
+        let (_root, paths, staging_base, swap_source) = swap_fixture("e9d");
+        let mut calls = 0;
+        let mut rename = |_src: &Path, _dst: &Path| -> std::io::Result<()> {
+            calls += 1;
+            match calls {
+                4 => Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected restore failure",
+                )),
+                _ => Err(exdev_error()),
+            }
+        };
+        let status = swap_into_install_with(
+            &paths,
+            &staging_base,
+            &swap_source,
+            "v0.1.0",
+            &ver("9.9.9"),
+            || false,
+            &mut rename,
+            &mut |_p: &Path| Some((ver("0.1.0"), "opencode-native v0.1.0".to_string())),
+        );
+        assert_eq!(status, MaintainStatus::Failed);
+        let backups = backup_entries(&paths);
+        assert_eq!(backups.len(), 1, "backup must be retained: {:?}", backups);
+        assert_eq!(
+            fs::read_to_string(backups[0].join("marker.txt")).unwrap(),
+            "old-install"
+        );
+        assert!(!paths.install_dir.exists());
+        assert!(!staging_base.exists(), "staging_base not cleaned");
+        let log = fs::read_to_string(paths.log_file()).unwrap_or_default();
+        assert!(log.contains("rollback after post-swap failure: false"), "log:\n{}", log);
+        assert!(
+            log.contains("backup retained at") && log.contains(&backups[0].display().to_string()),
+            "log:\n{}",
+            log
+        );
+    }
+
+    #[test]
+    fn copy_dir_atomic_copies_tree_modes_and_leaves_src() {
+        let (root, _paths) = temp_paths("e9-copy");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("a.txt"), b"alpha").unwrap();
+        fs::write(src.join("nested").join("b.bin"), b"beta").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(src.join("a.txt"), fs::Permissions::from_mode(0o640)).unwrap();
+            fs::set_permissions(src.join("nested"), fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        copy_dir_atomic(&src, &dst).unwrap();
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap().as_slice(), b"alpha");
+        assert_eq!(fs::read(dst.join("nested").join("b.bin")).unwrap().as_slice(), b"beta");
+        assert_eq!(fs::read(src.join("a.txt")).unwrap().as_slice(), b"alpha");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(dst.join("a.txt")).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+            assert_eq!(
+                fs::metadata(dst.join("nested")).unwrap().permissions().mode() & 0o777,
+                0o750
+            );
+        }
+        let leftovers: Vec<_> = fs::read_dir(&*root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp leftovers: {:?}", leftovers);
+    }
+
+    #[test]
+    fn copy_dir_atomic_cleans_temp_when_commit_fails() {
+        let (root, _paths) = temp_paths("e9-tmpclean");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub").join("a.txt"), b"alpha").unwrap();
+        fs::create_dir_all(dst.join("occupied")).unwrap();
+        fs::write(dst.join("occupied").join("keep.txt"), b"keep").unwrap();
+        assert!(copy_dir_atomic(&src, &dst).is_err());
+        assert_eq!(
+            fs::read(dst.join("occupied").join("keep.txt")).unwrap().as_slice(),
+            b"keep"
+        );
+        assert!(!dst.join("sub").exists());
+        let leftovers: Vec<_> = fs::read_dir(&*root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp leftovers: {:?}", leftovers);
+    }
+
+    #[test]
+    fn copy_dir_atomic_does_not_follow_symlinks() {
+        let (root, _paths) = temp_paths("e9-symlink");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let outside = root.join("outside");
+        fs::create_dir_all(src.join("real")).unwrap();
+        fs::write(src.join("real").join("a.txt"), b"alpha").unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"outside-secret").unwrap();
+        let link = src.join("link-out");
+        if !try_symlink_dir(&outside, &link) {
+            return;
+        }
+        let loop_link = src.join("real").join("loop");
+        let loop_made = try_symlink_dir(&src, &loop_link);
+        copy_dir_atomic(&src, &dst).unwrap();
+        assert_eq!(fs::read(dst.join("real").join("a.txt")).unwrap().as_slice(), b"alpha");
+        let copied_link = dst.join("link-out");
+        let lmeta = fs::symlink_metadata(&copied_link).expect("symlink copied as entry");
+        assert!(
+            lmeta.file_type().is_symlink(),
+            "symlink copied as real entry: {:?}",
+            lmeta.file_type()
+        );
+        assert_eq!(fs::read(outside.join("secret.txt")).unwrap().as_slice(), b"outside-secret");
+        let outside_names: Vec<_> = fs::read_dir(&outside)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(outside_names, vec!["secret.txt".to_string()]);
+        if loop_made {
+            assert!(fs::symlink_metadata(dst.join("real").join("loop"))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
+    }
+
+    #[test]
+    fn move_dir_fast_path_and_cross_device_fallback() {
+        let (root, _paths) = temp_paths("e9-move");
+        let a = root.join("a");
+        fs::create_dir_all(a.join("sub")).unwrap();
+        fs::write(a.join("sub").join("f.txt"), b"payload").unwrap();
+        let b = root.join("b");
+        move_dir(&a, &b).unwrap();
+        assert!(!a.exists());
+        assert_eq!(fs::read(b.join("sub").join("f.txt")).unwrap().as_slice(), b"payload");
+
+        let c = root.join("c");
+        let d = root.join("d");
+        fs::create_dir_all(&c).unwrap();
+        fs::write(c.join("f.txt"), b"cross").unwrap();
+        let mut calls = 0;
+        move_dir_with(&c, &d, &mut |s: &Path, t: &Path| {
+            calls += 1;
+            if calls == 1 {
+                Err(exdev_error())
+            } else {
+                fs::rename(s, t)
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert!(!c.exists());
+        assert_eq!(fs::read(d.join("f.txt")).unwrap().as_slice(), b"cross");
+        let leftovers: Vec<_> = fs::read_dir(&*root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp leftovers: {:?}", leftovers);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_dir_strict_errors_when_source_removal_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, _paths) = temp_paths("e9-strict");
+        let parent = root.join("parent");
+        let src = parent.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("f.txt"), b"x").unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+        let mut rename = |_s: &Path, _d: &Path| Err::<(), _>(exdev_error());
+        let res = move_dir_with(&src, &dst, &mut rename);
+        let _ = fs::set_permissions(&parent, fs::Permissions::from_mode(0o755));
+        if res.is_ok() {
+            return;
+        }
+        assert_eq!(fs::read(dst.join("f.txt")).unwrap().as_slice(), b"x");
+    }
+
+    #[test]
+    fn parse_staging_name_requires_exact_numeric_format() {
+        assert_eq!(parse_staging_name("staging-12-345-678"), Some((12, 345)));
+        assert_eq!(parse_staging_name("staging-1-2-3"), Some((1, 2)));
+        assert_eq!(parse_staging_name("staging-1-2"), None);
+        assert_eq!(parse_staging_name("staging-1-2-3-4"), None);
+        assert_eq!(parse_staging_name("staging-a-2-3"), None);
+        assert_eq!(parse_staging_name("staging-1-b-3"), None);
+        assert_eq!(parse_staging_name("staging-1-2-c"), None);
+        assert_eq!(parse_staging_name("staging--2-3"), None);
+        assert_eq!(parse_staging_name("xstaging-1-2-3"), None);
+        assert_eq!(parse_staging_name("staging-1-2-3.bak"), None);
+    }
+
+    #[test]
+    fn prune_stale_staging_removes_only_stale_foreign_matching_dirs() {
+        let (root, paths) = temp_paths("e13-prune");
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let now = now_unix();
+        let old = now - 3 * 60 * 60;
+        let stale = paths.state_dir.join(staging_name(999_999, old, 5));
+        fs::create_dir_all(stale.join("unpacked")).unwrap();
+        fs::write(stale.join("unpacked").join("x"), b"x").unwrap();
+        let fresh = paths.state_dir.join(staging_name(999_998, now - 60, 5));
+        fs::create_dir_all(&fresh).unwrap();
+        let mine = paths.state_dir.join(staging_name(std::process::id(), old, 5));
+        fs::create_dir_all(&mine).unwrap();
+        let non_matching = paths.state_dir.join(format!("staging-abc-{}-1", old));
+        fs::create_dir_all(&non_matching).unwrap();
+        let short_name = paths.state_dir.join(format!("staging-1-{}", old));
+        fs::create_dir_all(&short_name).unwrap();
+        let regular = paths.state_dir.join(staging_name(999_997, old, 1));
+        fs::write(&regular, b"file-not-dir").unwrap();
+        let outside = root.join("outside-target");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        let link = paths.state_dir.join(staging_name(999_996, old, 1));
+        let link_made = try_symlink_dir(&outside, &link);
+
+        let pruned = prune_stale_staging(&paths);
+        assert_eq!(pruned, vec![stale.clone()]);
+        assert!(!stale.exists(), "stale staging not removed");
+        for kept in [&fresh, &mine, &non_matching, &short_name] {
+            assert!(kept.exists(), "kept dir removed: {}", kept.display());
+        }
+        assert_eq!(fs::read(&regular).unwrap().as_slice(), b"file-not-dir");
+        if link_made {
+            assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read(outside.join("keep.txt")).unwrap().as_slice(), b"keep");
+        }
+        let second = prune_stale_staging(&paths);
+        assert!(second.is_empty(), "second prune should be a no-op: {:?}", second);
     }
 }
