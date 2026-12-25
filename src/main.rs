@@ -334,12 +334,28 @@ fn hash_hex_bytes(data: &[u8]) -> String {
         .collect()
 }
 
-fn http_agent() -> ureq::Agent {
+fn http_agent_with(
+    connect: Duration,
+    recv_response: Duration,
+    recv_body: Duration,
+    per_call: Duration,
+) -> ureq::Agent {
     let config = ureq::config::Config::builder()
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_response(Some(Duration::from_secs(180)))
+        .timeout_connect(Some(connect))
+        .timeout_recv_response(Some(recv_response))
+        .timeout_recv_body(Some(recv_body))
+        .timeout_per_call(Some(per_call))
         .build();
     ureq::Agent::new_with_config(config)
+}
+
+fn http_agent() -> ureq::Agent {
+    http_agent_with(
+        Duration::from_secs(30),
+        Duration::from_secs(180),
+        Duration::from_secs(600),
+        Duration::from_secs(900),
+    )
 }
 
 fn github_token_from(primary: Option<String>, secondary: Option<String>) -> Option<String> {
@@ -359,7 +375,10 @@ fn wants_github_auth(url: &str) -> bool {
 }
 
 fn http_get_string(url: &str) -> Result<String> {
-    let agent = http_agent();
+    http_get_string_with(&http_agent(), url)
+}
+
+fn http_get_string_with(agent: &ureq::Agent, url: &str) -> Result<String> {
     let mut req = agent.get(url).header("User-Agent", "opencode3-wrapper");
     let mut authenticated = false;
     if wants_github_auth(url) {
@@ -390,10 +409,13 @@ fn http_get_string(url: &str) -> Result<String> {
 }
 
 fn http_download(url: &str, dest: &Path) -> Result<()> {
+    http_download_with(&http_agent(), url, dest)
+}
+
+fn http_download_with(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    let agent = http_agent();
     let mut req = agent.get(url).header("User-Agent", "opencode3-wrapper");
     if wants_github_auth(url) {
         if let Some(token) = github_token() {
@@ -802,7 +824,7 @@ fn originals_lines(paths: &Paths, create_baseline: bool) -> Vec<String> {
 enum BaselineAction {
     Keep,
     Create,
-    Refresh,
+    Mismatch,
     Unavailable,
 }
 
@@ -819,12 +841,12 @@ fn baseline_action(
             if base == cur {
                 BaselineAction::Keep
             } else {
-                BaselineAction::Refresh
+                BaselineAction::Mismatch
             }
         }
         None => {
             if baseline_exists {
-                BaselineAction::Refresh
+                BaselineAction::Mismatch
             } else {
                 BaselineAction::Create
             }
@@ -873,24 +895,68 @@ fn heal_originals_baseline_lines(paths: &Paths) -> Vec<String> {
     let action = baseline_action(current, baseline_ref, exists);
     match action {
         BaselineAction::Keep | BaselineAction::Unavailable => Vec::new(),
-        BaselineAction::Create | BaselineAction::Refresh => {
+        BaselineAction::Mismatch => vec![rpt_warn(&format!(
+            "originals baseline mismatch; keeping existing baseline: {}",
+            bp.display()
+        ))],
+        BaselineAction::Create => {
             let Some((a, b)) = current else {
                 return Vec::new();
             };
             match write_baseline(paths, a, b) {
                 Ok(()) => vec![rpt_healed(&format!(
-                    "originals baseline {}: {}",
-                    if action == BaselineAction::Create {
-                        "created"
-                    } else {
-                        "refreshed after mismatch"
-                    },
+                    "originals baseline created: {}",
                     bp.display()
                 ))],
                 Err(e) => vec![rpt_warn(&format!("originals baseline heal failed: {}", e))],
             }
         }
     }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+/// Copy `src` to a fresh temp sibling and rename it over `dst`, so a symlink
+/// or hardlink at `dst` is replaced instead of written through.
+fn copy_file_atomic(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| anyhow!("no parent dir for {}", dst.display()))?;
+    fs::create_dir_all(parent)?;
+    let file_name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "shim".to_string());
+    let tmp = parent.join(format!(".{}.tmp-{}", file_name, std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let result = (|| -> Result<()> {
+        fs::copy(src, &tmp)
+            .with_context(|| format!("copy {} to {}", src.display(), tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+        }
+        fs::rename(&tmp, dst)
+            .with_context(|| format!("rename {} to {}", tmp.display(), dst.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn heal_shim_lines(paths: &Paths) -> Vec<String> {
@@ -901,7 +967,7 @@ fn heal_shim_lines(paths: &Paths) -> Vec<String> {
         Ok(p) => p,
         Err(_) => return Vec::new(),
     };
-    if src == paths.shim_exe() {
+    if same_file(&src, &paths.shim_exe()) {
         return Vec::new();
     }
     if let Some(parent) = paths.shim_exe().parent() {
@@ -913,22 +979,12 @@ fn heal_shim_lines(paths: &Paths) -> Vec<String> {
             ))];
         }
     }
-    match fs::copy(&src, paths.shim_exe()) {
-        Ok(_) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(
-                    paths.shim_exe(),
-                    fs::Permissions::from_mode(0o755),
-                );
-            }
-            vec![rpt_healed(&format!(
-                "shim installed: {} -> {}",
-                src.display(),
-                paths.shim_exe().display()
-            ))]
-        }
+    match copy_file_atomic(&src, &paths.shim_exe()) {
+        Ok(()) => vec![rpt_healed(&format!(
+            "shim installed: {} -> {}",
+            src.display(),
+            paths.shim_exe().display()
+        ))],
         Err(e) => vec![rpt_warn(&format!("shim heal failed: {}", e))],
     }
 }
@@ -1033,18 +1089,30 @@ fn clean_dir(path: &Path) {
     }
 }
 
-fn acquire_lock(paths: &Paths) -> Result<bool> {
+fn new_lock_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{}", std::process::id(), nanos)
+}
+
+fn acquire_lock(paths: &Paths) -> Result<Option<String>> {
     ensure_state(paths)?;
     let lock_path = paths.lock_file();
     for attempt in 0..2 {
         match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
             Ok(mut f) => {
-                let _ = writeln!(f, "{} {}", std::process::id(), now_unix());
-                return Ok(true);
+                let token = new_lock_token();
+                if let Err(e) = writeln!(f, "{} {} {}", std::process::id(), now_unix(), token) {
+                    let _ = fs::remove_file(&lock_path);
+                    return Err(e).context("write maintain lock");
+                }
+                return Ok(Some(token));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if attempt == 1 {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let mut stale = false;
                 if let Ok(meta) = fs::metadata(&lock_path) {
@@ -1068,16 +1136,22 @@ fn acquire_lock(paths: &Paths) -> Result<bool> {
                     let _ = fs::remove_file(&lock_path);
                     continue;
                 }
-                return Ok(false);
+                return Ok(None);
             }
             Err(e) => return Err(e).context("acquire maintain lock"),
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
-fn release_lock(paths: &Paths) {
-    let _ = fs::remove_file(paths.lock_file());
+fn release_lock(paths: &Paths, token: &str) {
+    let lock_path = paths.lock_file();
+    let Ok(text) = fs::read_to_string(&lock_path) else {
+        return;
+    };
+    if text.split_whitespace().nth(2) == Some(token) {
+        let _ = fs::remove_file(&lock_path);
+    }
 }
 
 fn download_and_verify(rel: &ReleaseInfo, staging_base: &Path) -> Result<String> {
@@ -1092,7 +1166,131 @@ fn download_and_verify(rel: &ReleaseInfo, staging_base: &Path) -> Result<String>
     Ok(hash)
 }
 
-fn maintain_inner(paths: &Paths, prefetched: Option<ReleaseInfo>) -> i32 {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaintainStatus {
+    Updated,
+    UpToDate,
+    Deferred,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpdateReport {
+    Updated(semver::Version, semver::Version),
+    UpToDate(semver::Version),
+    Installed(semver::Version),
+    Unavailable,
+    Deferred,
+    Failed,
+}
+
+fn update_report(
+    status: MaintainStatus,
+    before: Option<&semver::Version>,
+    after: Option<&semver::Version>,
+) -> UpdateReport {
+    match status {
+        MaintainStatus::Failed => UpdateReport::Failed,
+        MaintainStatus::Deferred => UpdateReport::Deferred,
+        _ => match (before, after) {
+            (Some(b), Some(a)) if b == a => UpdateReport::UpToDate(a.clone()),
+            (Some(b), Some(a)) => UpdateReport::Updated(b.clone(), a.clone()),
+            (None, Some(a)) => UpdateReport::Installed(a.clone()),
+            _ => UpdateReport::Unavailable,
+        },
+    }
+}
+
+fn swap_into_install<F: FnMut() -> bool>(
+    paths: &Paths,
+    staging_base: &Path,
+    swap_source: &Path,
+    installed_label: &str,
+    rel_version: &semver::Version,
+    mut running: F,
+) -> MaintainStatus {
+    // A native session may have started while the download was in flight.
+    if running() {
+        log_line(
+            paths,
+            "DEFERRED opencode-native process started during update; install left untouched",
+        );
+        clean_dir(staging_base);
+        return MaintainStatus::Deferred;
+    }
+    let mut backup_path: Option<PathBuf> = None;
+    if paths.install_dir.exists() {
+        if let Err(e) = fs::create_dir_all(&paths.backups_dir) {
+            log_line(paths, &format!("ERROR create backups dir failed: {}", e));
+            clean_dir(staging_base);
+            return MaintainStatus::Failed;
+        }
+        let mut candidate = paths
+            .backups_dir
+            .join(format!("{}-v{}", now_stamp(), installed_label.trim_start_matches('v')));
+        if candidate.exists() {
+            candidate = paths.backups_dir.join(format!(
+                "{}-v{}-{}",
+                now_stamp(),
+                installed_label.trim_start_matches('v'),
+                std::process::id()
+            ));
+        }
+        if let Err(e) = fs::rename(&paths.install_dir, &candidate) {
+            log_line(paths, &format!("ERROR backup rename failed: {}", e));
+            clean_dir(staging_base);
+            return MaintainStatus::Failed;
+        }
+        backup_path = Some(candidate);
+    }
+    if let Err(e) = fs::rename(swap_source, &paths.install_dir) {
+        log_line(paths, &format!("ERROR install rename failed: {}", e));
+        let mut rolled = false;
+        if let Some(backup) = &backup_path {
+            if fs::rename(backup, &paths.install_dir).is_ok() {
+                rolled = true;
+            }
+        }
+        log_line(
+            paths,
+            &format!("rollback after install rename failure: {}", rolled),
+        );
+        clean_dir(staging_base);
+        return MaintainStatus::Failed;
+    }
+    match run_version(&paths.native_exe()) {
+        Some((v, _)) if v == *rel_version => {}
+        other => {
+            log_line(
+                paths,
+                &format!("ERROR post-swap --version check failed: {:?}", other.map(|(v, _)| v)),
+            );
+            let failed_dir = staging_base.join("failed-install");
+            let _ = fs::rename(&paths.install_dir, &failed_dir);
+            let mut rolled = false;
+            if let Some(backup) = &backup_path {
+                if fs::rename(backup, &paths.install_dir).is_ok() {
+                    rolled = true;
+                }
+            }
+            log_line(paths, &format!("rollback after post-swap failure: {}", rolled));
+            clean_dir(staging_base);
+            return MaintainStatus::Failed;
+        }
+    }
+    prune_backups(paths);
+    MaintainStatus::Updated
+}
+
+fn maintain_inner(paths: &Paths, prefetched: Option<ReleaseInfo>) -> MaintainStatus {
+    maintain_inner_with(paths, prefetched, native_running)
+}
+
+fn maintain_inner_with<F: FnMut() -> bool>(
+    paths: &Paths,
+    prefetched: Option<ReleaseInfo>,
+    mut running: F,
+) -> MaintainStatus {
     for line in originals_lines(paths, true) {
         log_line(paths, &line);
     }
@@ -1108,7 +1306,7 @@ fn maintain_inner(paths: &Paths, prefetched: Option<ReleaseInfo>) -> i32 {
             Ok(r) => r,
             Err(e) => {
                 log_line(paths, &format!("ERROR maintain fetch latest failed: {}", e));
-                return 1;
+                return MaintainStatus::Failed;
             }
         },
     };
@@ -1126,13 +1324,13 @@ fn maintain_inner(paths: &Paths, prefetched: Option<ReleaseInfo>) -> i32 {
                 if let Err(e) = stamp_last_check(paths) {
                     log_line(paths, &format!("WARN stamp last-check failed: {}", e));
                 }
-                return 0;
+                return MaintainStatus::UpToDate;
             }
         }
     }
-    if native_running() {
+    if running() {
         log_line(paths, "DEFERRED opencode-native process running");
-        return 0;
+        return MaintainStatus::Deferred;
     }
     for line in shim_lines(paths) {
         if line.starts_with("WARN") {
@@ -1142,7 +1340,7 @@ fn maintain_inner(paths: &Paths, prefetched: Option<ReleaseInfo>) -> i32 {
     let staging_base = paths.state_dir.join(staging_dir_name());
     if let Err(e) = fs::create_dir_all(&staging_base) {
         log_line(paths, &format!("ERROR create staging failed: {}", e));
-        return 1;
+        return MaintainStatus::Failed;
     }
     let asset_path = staging_base.join(&rel.asset_name);
     let hash = match download_and_verify(&rel, &staging_base) {
@@ -1150,7 +1348,7 @@ fn maintain_inner(paths: &Paths, prefetched: Option<ReleaseInfo>) -> i32 {
         Err(e) => {
             log_line(paths, &format!("ERROR download/verify failed: {}", e));
             clean_dir(&staging_base);
-            return 1;
+            return MaintainStatus::Failed;
         }
     };
     let _ = asset_path;
@@ -1159,14 +1357,14 @@ fn maintain_inner(paths: &Paths, prefetched: Option<ReleaseInfo>) -> i32 {
     if let Err(e) = unpack_tar_gz(&staging_base.join(&rel.asset_name), &unpack_dir) {
         log_line(paths, &format!("ERROR unpack failed: {}", e));
         clean_dir(&staging_base);
-        return 1;
+        return MaintainStatus::Failed;
     }
     let staged_exe = match find_native_exe(&unpack_dir) {
         Some(p) => p,
         None => {
             log_line(paths, "ERROR staged opencode-native.exe not found after unpack");
             clean_dir(&staging_base);
-            return 1;
+            return MaintainStatus::Failed;
         }
     };
     match run_version(&staged_exe) {
@@ -1177,12 +1375,12 @@ fn maintain_inner(paths: &Paths, prefetched: Option<ReleaseInfo>) -> i32 {
                 &format!("ERROR staged --version v{} != latest v{}", v, rel.version_str),
             );
             clean_dir(&staging_base);
-            return 1;
+            return MaintainStatus::Failed;
         }
         None => {
             log_line(paths, "ERROR staged --version failed");
             clean_dir(&staging_base);
-            return 1;
+            return MaintainStatus::Failed;
         }
     }
     let swap_source: PathBuf = {
@@ -1194,107 +1392,59 @@ fn maintain_inner(paths: &Paths, prefetched: Option<ReleaseInfo>) -> i32 {
             if let Err(e) = copy_dir_contents(&parent, &normalized) {
                 log_line(paths, &format!("ERROR normalize staged install failed: {}", e));
                 clean_dir(&staging_base);
-                return 1;
+                return MaintainStatus::Failed;
             }
             normalized
         }
     };
-    let mut backup_path: Option<PathBuf> = None;
-    if paths.install_dir.exists() {
-        if let Err(e) = fs::create_dir_all(&paths.backups_dir) {
-            log_line(paths, &format!("ERROR create backups dir failed: {}", e));
-            clean_dir(&staging_base);
-            return 1;
+    let status = swap_into_install(
+        paths,
+        &staging_base,
+        &swap_source,
+        &installed_label,
+        &rel.version,
+        running,
+    );
+    if status == MaintainStatus::Updated {
+        if let Err(e) = stamp_last_check(paths) {
+            log_line(paths, &format!("WARN stamp last-check failed: {}", e));
         }
-        let mut candidate = paths
-            .backups_dir
-            .join(format!("{}-v{}", now_stamp(), installed_label.trim_start_matches('v')));
-        if candidate.exists() {
-            candidate = paths.backups_dir.join(format!(
-                "{}-v{}-{}",
-                now_stamp(),
-                installed_label.trim_start_matches('v'),
-                std::process::id()
-            ));
-        }
-        if let Err(e) = fs::rename(&paths.install_dir, &candidate) {
-            log_line(paths, &format!("ERROR backup rename failed: {}", e));
-            clean_dir(&staging_base);
-            return 1;
-        }
-        backup_path = Some(candidate);
-    }
-    if let Err(e) = fs::rename(&swap_source, &paths.install_dir) {
-        log_line(paths, &format!("ERROR install rename failed: {}", e));
-        let mut rolled = false;
-        if let Some(backup) = &backup_path {
-            if fs::rename(backup, &paths.install_dir).is_ok() {
-                rolled = true;
-            }
-        }
+        clean_dir(&staging_base);
         log_line(
             paths,
-            &format!("rollback after install rename failure: {}", rolled),
+            &format!("UPDATED {} -> v{}", installed_label, rel.version_str),
         );
-        clean_dir(&staging_base);
-        return 1;
     }
-    match run_version(&paths.native_exe()) {
-        Some((v, _)) if v == rel.version => {}
-        other => {
-            log_line(
-                paths,
-                &format!("ERROR post-swap --version check failed: {:?}", other.map(|(v, _)| v)),
-            );
-            let failed_dir = staging_base.join("failed-install");
-            let _ = fs::rename(&paths.install_dir, &failed_dir);
-            let mut rolled = false;
-            if let Some(backup) = &backup_path {
-                if fs::rename(backup, &paths.install_dir).is_ok() {
-                    rolled = true;
-                }
-            }
-            log_line(paths, &format!("rollback after post-swap failure: {}", rolled));
-            clean_dir(&staging_base);
-            return 1;
-        }
-    }
-    prune_backups(paths);
-    if let Err(e) = stamp_last_check(paths) {
-        log_line(paths, &format!("WARN stamp last-check failed: {}", e));
-    }
-    clean_dir(&staging_base);
-    log_line(
-        paths,
-        &format!("UPDATED {} -> v{}", installed_label, rel.version_str),
-    );
-    0
+    status
 }
 
-fn run_maintain(paths: &Paths, prefetched: Option<ReleaseInfo>) -> i32 {
+fn run_maintain(paths: &Paths, prefetched: Option<ReleaseInfo>) -> MaintainStatus {
     if let Err(e) = ensure_state(paths) {
         eprintln!("ERROR {}", e);
-        return 1;
+        return MaintainStatus::Failed;
     }
     match acquire_lock(paths) {
-        Ok(true) => {
-            let code = maintain_inner(paths, prefetched);
-            release_lock(paths);
-            code
+        Ok(Some(token)) => {
+            let status = maintain_inner(paths, prefetched);
+            release_lock(paths, &token);
+            status
         }
-        Ok(false) => {
+        Ok(None) => {
             log_line(paths, "DEFERRED maintain.lock held by another run");
-            0
+            MaintainStatus::Deferred
         }
         Err(e) => {
             log_line(paths, &format!("ERROR maintain lock failed: {}", e));
-            1
+            MaintainStatus::Failed
         }
     }
 }
 
 fn do_maintain(paths: &Paths) -> i32 {
-    run_maintain(paths, None)
+    match run_maintain(paths, None) {
+        MaintainStatus::Failed => 1,
+        _ => 0,
+    }
 }
 
 fn do_update(paths: &Paths, extra: &[String]) -> i32 {
@@ -1327,32 +1477,74 @@ fn do_update(paths: &Paths, extra: &[String]) -> i32 {
         );
         return 0;
     }
-    let code = run_maintain(paths, Some(rel));
-    if code != 0 {
-        println!(
-            "{}",
-            rpt_fail(&format!(
-                "update failed; see {}",
-                paths.log_file().display()
-            ))
-        );
-        return code;
-    }
-    let after = installed_version(paths);
-    match (&before, &after) {
-        (Some(b), Some(a)) if b == a => {
-            println!("{}", rpt_pass(&format!("up to date: v{}", a)))
+    let status = run_maintain(paths, Some(rel));
+    let after = if status == MaintainStatus::Failed {
+        None
+    } else {
+        installed_version(paths)
+    };
+    match update_report(status, before.as_ref(), after.as_ref()) {
+        UpdateReport::Failed => {
+            println!(
+                "{}",
+                rpt_fail(&format!(
+                    "update failed; see {}",
+                    paths.log_file().display()
+                ))
+            );
+            1
         }
-        (Some(b), Some(a)) => {
-            println!("{}", rpt_pass(&format!("updated: v{} -> v{}", b, a)))
+        UpdateReport::Deferred => {
+            println!(
+                "{}",
+                rpt_warn("deferred: maintain did not run (lock held or opencode-native running); install unchanged; re-run opencode3 update")
+            );
+            0
         }
-        (None, Some(a)) => println!("{}", rpt_pass(&format!("installed: v{}", a))),
-        _ => println!(
-            "{}",
-            rpt_warn("update finished but native version is unavailable")
-        ),
+        UpdateReport::UpToDate(a) => {
+            println!("{}", rpt_pass(&format!("up to date: v{}", a)));
+            0
+        }
+        UpdateReport::Updated(b, a) => {
+            println!("{}", rpt_pass(&format!("updated: v{} -> v{}", b, a)));
+            0
+        }
+        UpdateReport::Installed(a) => {
+            println!("{}", rpt_pass(&format!("installed: v{}", a)));
+            0
+        }
+        UpdateReport::Unavailable => {
+            println!(
+                "{}",
+                rpt_warn("update finished but native version is unavailable")
+            );
+            0
+        }
     }
-    0
+}
+
+fn check_status(
+    installed: Option<&semver::Version>,
+    runnable: bool,
+    latest: &semver::Version,
+) -> &'static str {
+    match (installed, runnable) {
+        (Some(v), true) if v == latest => "UP-TO-DATE",
+        (Some(_), _) => "UPDATE AVAILABLE",
+        (None, _) => "NOT INSTALLED",
+    }
+}
+
+/// Stamp last-check.json only for UP-TO-DATE, so an available update is not
+/// throttled for 20h. A stamp failure warns and never fails the check.
+fn stamp_check_result(paths: &Paths, state: &str) -> Option<String> {
+    if state != "UP-TO-DATE" {
+        return None;
+    }
+    match stamp_last_check(paths) {
+        Ok(()) => None,
+        Err(e) => Some(rpt_warn(&format!("stamp last-check failed: {}", e))),
+    }
 }
 
 fn do_check(paths: &Paths) -> i32 {
@@ -1394,15 +1586,10 @@ fn do_check(paths: &Paths) -> i32 {
         Ok(rel) => {
             println!("{}", field_row("latest:", 12, &format!("v{}", rel.version_str)));
             println!("{}", field_row("asset:", 12, &rel.asset_name));
-            let state = match (&installed, runnable) {
-                (Some(v), true) if *v == rel.version => "UP-TO-DATE",
-                (Some(_), _) => "UPDATE AVAILABLE",
-                (None, _) => "NOT INSTALLED",
-            };
+            let state = check_status(installed.as_ref(), runnable, &rel.version);
             println!("{}", field_row("status:", 12, state));
-            if let Err(e) = stamp_last_check(paths) {
-                println!("{}", rpt_warn(&format!("stamp last-check failed: {}", e)));
-                return 1;
+            if let Some(warn) = stamp_check_result(paths, state) {
+                println!("{}", warn);
             }
             log_line(
                 paths,
@@ -1738,17 +1925,22 @@ fn bun_candidates() -> Vec<(PathBuf, bool)> {
 }
 
 fn bun_lines() -> Vec<String> {
-    let env_val = env::var("OPENCODE_BUN").ok();
+    bun_lines_with(env::var("OPENCODE_BUN").ok(), &bun_candidates())
+}
+
+fn bun_lines_with(env_val: Option<String>, candidates: &[(PathBuf, bool)]) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     match &env_val {
         Some(v) if !v.is_empty() => lines.push(format!("OPENCODE_BUN: {}", v)),
         _ => lines.push("OPENCODE_BUN: unset".to_string()),
     }
-    match decide_bun(env_val, &bun_candidates()) {
+    match decide_bun(env_val, candidates) {
         BunDecision::Respect(v) => {
             lines.push("bun effective source: env".to_string());
             if !Path::new(&v).is_absolute() {
                 lines.push(format!("WARN OPENCODE_BUN set but relative: {}", v));
+            } else if !Path::new(&v).exists() {
+                lines.push(format!("WARN OPENCODE_BUN missing: {}", v));
             }
         }
         BunDecision::Inject(cand) => lines.push(format!(
@@ -2144,6 +2336,13 @@ fn scan_one_plugin_dir(path: &Path, name: String, check_only: bool) -> PluginDir
     }
 }
 
+fn plugin_dir_within_root(plugins_dir: &Path, plugin_dir: &Path) -> bool {
+    match (fs::canonicalize(plugins_dir), fs::canonicalize(plugin_dir)) {
+        (Ok(root), Ok(dir)) => dir.parent() == Some(root.as_path()),
+        _ => false,
+    }
+}
+
 fn scan_plugins(
     plugins_dir: &Path,
     check_only: bool,
@@ -2153,10 +2352,30 @@ fn scan_plugins(
     let mut scans: Vec<PluginDirScan> = Vec::new();
     for entry in entries {
         let path = entry.path();
-        if !path.is_dir() {
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        if file_type.is_symlink() {
+            if !path.is_dir() {
+                continue;
+            }
+            scans.push(PluginDirScan {
+                name,
+                path,
+                decision: CompatDecision::SkipNotPlugin,
+                skip_reason: Some("symlinked plugin dir (not followed)".to_string()),
+                warn_bad_pkg: false,
+                warn_detail: String::new(),
+                tui_source: String::new(),
+                carrier_detail: String::new(),
+            });
             continue;
         }
-        let name = entry.file_name().to_string_lossy().to_string();
+        if !file_type.is_dir() {
+            continue;
+        }
         if name.starts_with('.') || name == "node_modules" {
             let reason = if name == "node_modules" {
                 "node_modules".to_string()
@@ -2466,14 +2685,72 @@ fn plugin_doctor_lines(paths: &Paths) -> Vec<String> {
     lines
 }
 
+fn stub_tmp_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn write_stub_new(stub_path: &Path, name: &str) -> std::io::Result<bool> {
-    match OpenOptions::new().write(true).create_new(true).open(stub_path) {
-        Ok(mut f) => {
-            f.write_all(stub_content(name).as_bytes())?;
-            Ok(true)
+    write_stub_new_with(stub_path, name, |f, bytes| f.write_all(bytes))
+}
+
+/// Write the stub to a temp sibling, then rename it into place. An existing
+/// tui.js is never overwritten, and a failed write leaves no partial file.
+fn write_stub_new_with<W>(
+    stub_path: &Path,
+    name: &str,
+    mut write: W,
+) -> std::io::Result<bool>
+where
+    W: FnMut(&mut File, &[u8]) -> std::io::Result<()>,
+{
+    match fs::symlink_metadata(stub_path) {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let parent = stub_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = stub_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "tui.js".to_string());
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}-{}",
+        file_name,
+        std::process::id(),
+        stub_tmp_seq()
+    ));
+    let content = stub_content(name);
+    let written = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        write(&mut f, content.as_bytes())?;
+        f.sync_all().ok();
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    match fs::symlink_metadata(stub_path) {
+        Ok(_) => {
+            let _ = fs::remove_file(&tmp);
+            return Ok(false);
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(e),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    match fs::rename(&tmp, stub_path) {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
     }
 }
 
@@ -2583,6 +2860,16 @@ fn do_compat(paths: &Paths, extra: &[String]) -> i32 {
             }
             CompatDecision::WouldStub => {
                 let stub_path = scan.path.join("tui.js");
+                if !plugin_dir_within_root(&paths.plugins_dir, &scan.path) {
+                    had_write_error = true;
+                    println!(
+                        "compat {}: {}ERROR stub-write-refused: plugin dir resolves outside plugins dir: {}",
+                        scan.name,
+                        warn_prefix,
+                        scan.path.display()
+                    );
+                    continue;
+                }
                 match write_stub_new(&stub_path, &scan.name) {
                     Ok(true) => {
                         println!(
@@ -2618,6 +2905,20 @@ fn do_compat(paths: &Paths, extra: &[String]) -> i32 {
         0
     }
 }
+fn exit_code_from_status(status: &std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return 128 + sig;
+        }
+    }
+    1
+}
+
 fn do_launch(paths: &Paths, args: &[String]) -> i32 {
     let _ = ensure_state(paths);
     let exe = paths.native_exe();
@@ -2668,7 +2969,7 @@ fn do_launch(paths: &Paths, args: &[String]) -> i32 {
     }
     let status = cmd.status();
     match status {
-        Ok(s) => s.code().unwrap_or(1),
+        Ok(s) => exit_code_from_status(&s),
         Err(e) => {
             eprintln!("ERROR launch failed: {}", e);
             1
@@ -2685,7 +2986,7 @@ fn do_install_shim(paths: &Paths) -> i32 {
         }
     };
     let dst = paths.shim_exe();
-    if src == dst {
+    if same_file(&src, &dst) {
         println!("shim already current exe: {}", dst.display());
         return 0;
     }
@@ -2693,13 +2994,8 @@ fn do_install_shim(paths: &Paths) -> i32 {
         eprintln!("ERROR create bin dir {}: {}", paths.bin_dir.display(), e);
         return 1;
     }
-    match fs::copy(&src, &dst) {
-        Ok(_) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
-            }
+    match copy_file_atomic(&src, &dst) {
+        Ok(()) => {
             println!("installed shim: {} -> {}", src.display(), dst.display());
             println!("ensure {} is on your PATH", paths.bin_dir.display());
             0
@@ -2711,20 +3007,55 @@ fn do_install_shim(paths: &Paths) -> i32 {
     }
 }
 
+fn usage_error(usage: &str) -> i32 {
+    eprintln!("usage: {}", usage);
+    2
+}
+
+fn dispatch(paths: &Paths, args: &[String]) -> i32 {
+    let extra: &[String] = if args.len() > 1 { &args[1..] } else { &[] };
+    match args.first().map(|s| s.as_str()) {
+        Some("maintain") => {
+            if !extra.is_empty() {
+                return usage_error("opencode3 maintain");
+            }
+            do_maintain(paths)
+        }
+        Some("update") => do_update(paths, extra),
+        Some("check") => {
+            if !extra.is_empty() {
+                return usage_error("opencode3 check");
+            }
+            do_check(paths)
+        }
+        Some("doctor") => do_doctor(paths, extra),
+        Some("version") => {
+            if !extra.is_empty() {
+                return usage_error("opencode3 version");
+            }
+            do_version(paths)
+        }
+        Some("selftest") => {
+            if !extra.is_empty() {
+                return usage_error("opencode3 selftest");
+            }
+            do_selftest(paths)
+        }
+        Some("compat") => do_compat(paths, extra),
+        Some("install-shim") => {
+            if !extra.is_empty() {
+                return usage_error("opencode3 install-shim");
+            }
+            do_install_shim(paths)
+        }
+        _ => do_launch(paths, args),
+    }
+}
+
 fn main() -> ExitCode {
     let paths = Paths::from_env();
     let args: Vec<String> = env::args().skip(1).collect();
-    let code: i32 = match args.first().map(|s| s.as_str()) {
-        Some("maintain") => do_maintain(&paths),
-        Some("update") => do_update(&paths, &args[1..]),
-        Some("check") => do_check(&paths),
-        Some("doctor") => do_doctor(&paths, &args[1..]),
-        Some("version") => do_version(&paths),
-        Some("selftest") => do_selftest(&paths),
-        Some("compat") => do_compat(&paths, &args[1..]),
-        Some("install-shim") => do_install_shim(&paths),
-        _ => do_launch(&paths, &args),
-    };
+    let code: i32 = dispatch(&paths, &args);
     ExitCode::from(code.clamp(0, 255) as u8)
 }
 
@@ -2916,9 +3247,9 @@ mod tests {
     fn baseline_action_cases() {
         use BaselineAction::*;
         assert_eq!(baseline_action(Some(("a", "b")), Some(("a", "b")), true), Keep);
-        assert_eq!(baseline_action(Some(("a", "b")), Some(("a", "x")), true), Refresh);
+        assert_eq!(baseline_action(Some(("a", "b")), Some(("a", "x")), true), Mismatch);
         assert_eq!(baseline_action(Some(("a", "b")), None, false), Create);
-        assert_eq!(baseline_action(Some(("a", "b")), None, true), Refresh);
+        assert_eq!(baseline_action(Some(("a", "b")), None, true), Mismatch);
         assert_eq!(baseline_action(None, Some(("a", "b")), true), Unavailable);
         assert_eq!(baseline_action(None, None, false), Unavailable);
     }
@@ -3106,5 +3437,660 @@ mod tests {
             hash_hex_bytes(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    struct TempRoot(PathBuf);
+
+    impl std::ops::Deref for TempRoot {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_paths(tag: &str) -> (TempRoot, Paths) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let n = stub_tmp_seq();
+        let root = env::temp_dir().join(format!(
+            "opencode3-zephyr-{}-{}-{}-{}",
+            tag,
+            std::process::id(),
+            nanos,
+            n
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let paths = Paths {
+            plugins_dir: root.join("plugins"),
+            install_dir: root.join("install"),
+            state_dir: root.join("state"),
+            backups_dir: root.join("backups"),
+            bin_dir: root.join("bin"),
+            root: root.clone(),
+        };
+        (TempRoot(root), paths)
+    }
+
+    fn ver(s: &str) -> semver::Version {
+        semver::Version::parse(s).unwrap()
+    }
+
+    fn try_symlink_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    fn try_symlink_file(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    // E1
+    #[test]
+    fn shim_copy_replaces_symlink_without_touching_target() {
+        let (root, paths) = temp_paths("e1-symlink");
+        fs::create_dir_all(&paths.bin_dir).unwrap();
+        let src = root.join("wrapper-src");
+        fs::write(&src, b"new-shim-bytes").unwrap();
+        let target = paths.bin_dir.join("real-file");
+        fs::write(&target, b"original-target-bytes").unwrap();
+        let dst = paths.bin_dir.join("opencode3-link");
+        if !try_symlink_file(&target, &dst) {
+            return;
+        }
+        assert!(!same_file(&src, &dst));
+        copy_file_atomic(&src, &dst).unwrap();
+        assert_eq!(
+            fs::read(&target).unwrap().as_slice(),
+            b"original-target-bytes"
+        );
+        assert!(!fs::symlink_metadata(&dst).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&dst).unwrap().as_slice(), b"new-shim-bytes");
+        let leftovers: Vec<_> = fs::read_dir(&paths.bin_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp leftovers: {:?}", leftovers);
+    }
+
+    #[test]
+    fn shim_copy_replaces_hardlink_without_touching_original() {
+        let (root, paths) = temp_paths("e1-hardlink");
+        fs::create_dir_all(&paths.bin_dir).unwrap();
+        let src = root.join("wrapper-src");
+        fs::write(&src, b"new-shim-bytes").unwrap();
+        let original = paths.bin_dir.join("real-file");
+        fs::write(&original, b"original-target-bytes").unwrap();
+        let dst = paths.bin_dir.join("opencode3-hard");
+        if fs::hard_link(&original, &dst).is_err() {
+            return;
+        }
+        #[cfg(unix)]
+        assert!(same_file(&original, &dst));
+        copy_file_atomic(&src, &dst).unwrap();
+        assert_eq!(
+            fs::read(&original).unwrap().as_slice(),
+            b"original-target-bytes"
+        );
+        assert_eq!(fs::read(&dst).unwrap().as_slice(), b"new-shim-bytes");
+    }
+
+    #[test]
+    fn shim_same_file_follows_symlink_and_matches_self() {
+        let (root, paths) = temp_paths("e1-same");
+        fs::create_dir_all(&paths.bin_dir).unwrap();
+        let real = paths.bin_dir.join("opencode3.exe");
+        fs::write(&real, b"bin").unwrap();
+        assert!(same_file(&real, &real));
+        assert!(!same_file(&real, &root.join("missing.exe")));
+        let link = paths.bin_dir.join("alias.exe");
+        if try_symlink_file(&real, &link) {
+            assert!(same_file(&real, &link));
+        }
+    }
+
+    // E2
+    #[test]
+    fn doctor_mismatch_warns_and_keeps_baseline() {
+        let (_root, paths) = temp_paths("e2");
+        fs::create_dir_all(&paths.bin_dir).unwrap();
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        fs::write(paths.original_exe(), b"tampered-one").unwrap();
+        fs::write(paths.original2_exe(), b"tampered-two").unwrap();
+        let baseline_text = serde_json::to_string_pretty(&json!({
+            "opencodeHash": "aaaa",
+            "opencode2Hash": "bbbb",
+            "recordedAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        fs::write(paths.baseline_file(), &baseline_text).unwrap();
+        let heal = heal_originals_baseline_lines(&paths);
+        assert!(
+            heal.iter()
+                .any(|l| l.starts_with("! WARN") && l.contains("mismatch")),
+            "heal lines: {:?}",
+            heal
+        );
+        assert!(
+            !heal.iter().any(|l| l.starts_with('↻')),
+            "must not heal on mismatch: {:?}",
+            heal
+        );
+        assert_eq!(
+            fs::read_to_string(paths.baseline_file()).unwrap(),
+            baseline_text
+        );
+        let lines = originals_lines(&paths, false);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("WARN originals mismatch")),
+            "lines: {:?}",
+            lines
+        );
+    }
+
+    // E3 + E15
+    #[test]
+    fn check_status_and_stamp_only_when_up_to_date() {
+        let v1 = ver("0.1.0");
+        let v2 = ver("0.2.0");
+        assert_eq!(check_status(Some(&v1), true, &v1), "UP-TO-DATE");
+        assert_eq!(check_status(Some(&v1), false, &v1), "UPDATE AVAILABLE");
+        assert_eq!(check_status(Some(&v1), true, &v2), "UPDATE AVAILABLE");
+        assert_eq!(check_status(None, true, &v1), "NOT INSTALLED");
+
+        let (_root, paths) = temp_paths("e3");
+        assert_eq!(stamp_check_result(&paths, "UPDATE AVAILABLE"), None);
+        assert!(!paths.last_check_file().exists());
+        assert_eq!(stamp_check_result(&paths, "NOT INSTALLED"), None);
+        assert!(!paths.last_check_file().exists());
+        assert_eq!(stamp_check_result(&paths, "UP-TO-DATE"), None);
+        assert!(paths.last_check_file().exists());
+        assert!(read_last_check(&paths).is_some());
+    }
+
+    #[test]
+    fn check_stamp_failure_warns_without_failing() {
+        let (_root, paths) = temp_paths("e15");
+        fs::create_dir_all(paths.last_check_file()).unwrap();
+        let warn = stamp_check_result(&paths, "UP-TO-DATE").expect("expected stamp warning");
+        assert!(warn.starts_with("! WARN"), "warn line: {}", warn);
+        assert!(
+            warn.contains("stamp last-check failed"),
+            "warn line: {}",
+            warn
+        );
+    }
+
+    // E4
+    #[test]
+    fn lock_release_requires_matching_token() {
+        let (_root, paths) = temp_paths("e4");
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let foreign = "999999 1 foreign-token\n";
+        fs::write(paths.lock_file(), foreign).unwrap();
+        release_lock(&paths, "our-token");
+        assert!(paths.lock_file().exists());
+        assert_eq!(fs::read_to_string(paths.lock_file()).unwrap(), foreign);
+        release_lock(&paths, "foreign-token");
+        assert!(!paths.lock_file().exists());
+        release_lock(&paths, "missing-lock-is-noop");
+    }
+
+    #[test]
+    fn lock_acquire_writes_pid_and_token() {
+        let (_root, paths) = temp_paths("e4b");
+        let token = acquire_lock(&paths).unwrap().expect("lock acquired");
+        let text = fs::read_to_string(paths.lock_file()).unwrap();
+        let parts: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], std::process::id().to_string());
+        assert_eq!(parts[2], token);
+        assert!(acquire_lock(&paths).unwrap().is_none());
+        release_lock(&paths, "wrong-token");
+        assert!(paths.lock_file().exists());
+        release_lock(&paths, &token);
+        assert!(!paths.lock_file().exists());
+    }
+
+    #[test]
+    fn lock_stale_steal_respects_two_hour_boundary() {
+        let (_root, paths) = temp_paths("e4c");
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let fresh = format!("1 {} fresh-token\n", now_unix() - 7000);
+        fs::write(paths.lock_file(), fresh).unwrap();
+        assert!(acquire_lock(&paths).unwrap().is_none());
+        let stale = format!("1 {} stale-token\n", now_unix() - 8000);
+        fs::write(paths.lock_file(), stale).unwrap();
+        let token = acquire_lock(&paths).unwrap().expect("stale lock stolen");
+        assert_ne!(token, "stale-token");
+        let text = fs::read_to_string(paths.lock_file()).unwrap();
+        assert_eq!(text.split_whitespace().nth(2), Some(token.as_str()));
+    }
+
+    // E5
+    fn fake_release(version: &str) -> ReleaseInfo {
+        ReleaseInfo {
+            version_str: version.to_string(),
+            version: ver(version),
+            asset_name: format!("opencode-native-{}-test.tar.gz", version),
+            asset_url: "http://127.0.0.1:9/never".to_string(),
+            asset_digest: Some("00".to_string()),
+            sha_url: None,
+        }
+    }
+
+    #[test]
+    fn update_report_deferred_is_never_up_to_date() {
+        let v1 = ver("0.1.0");
+        let v2 = ver("0.2.0");
+        assert_eq!(
+            update_report(MaintainStatus::Deferred, Some(&v1), Some(&v1)),
+            UpdateReport::Deferred
+        );
+        assert_eq!(
+            update_report(MaintainStatus::Failed, Some(&v1), Some(&v1)),
+            UpdateReport::Failed
+        );
+        assert_eq!(
+            update_report(MaintainStatus::UpToDate, Some(&v1), Some(&v1)),
+            UpdateReport::UpToDate(v1.clone())
+        );
+        assert_eq!(
+            update_report(MaintainStatus::Updated, Some(&v1), Some(&v2)),
+            UpdateReport::Updated(v1.clone(), v2.clone())
+        );
+        assert_eq!(
+            update_report(MaintainStatus::Updated, None, Some(&v2)),
+            UpdateReport::Installed(v2.clone())
+        );
+        assert_eq!(
+            update_report(MaintainStatus::Updated, Some(&v1), None),
+            UpdateReport::Unavailable
+        );
+    }
+
+    #[test]
+    fn maintain_with_held_lock_defers_and_keeps_foreign_lock() {
+        let (_root, paths) = temp_paths("e5");
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let foreign = format!("999999 {} foreign-token\n", now_unix());
+        fs::write(paths.lock_file(), &foreign).unwrap();
+        let status = run_maintain(&paths, Some(fake_release("9.9.9")));
+        assert_eq!(status, MaintainStatus::Deferred);
+        assert_eq!(fs::read_to_string(paths.lock_file()).unwrap(), foreign);
+        assert!(!paths.install_dir.exists());
+        let names: Vec<_> = fs::read_dir(&paths.state_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.starts_with("staging-")),
+            "deferred maintain must not create staging: {:?}",
+            names
+        );
+        assert!(names.contains(&"wrapper.log".to_string()), "names: {:?}", names);
+        assert_eq!(
+            update_report(status, Some(&ver("0.1.0")), Some(&ver("0.1.0"))),
+            UpdateReport::Deferred
+        );
+    }
+
+    // E6
+    fn spawn_http_server(
+        stall_body: bool,
+    ) -> (String, std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let body = if stall_body {
+                "partial-body"
+            } else {
+                "complete-body"
+            };
+            let declared_len = if stall_body { 100 } else { body.len() };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                declared_len, body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            if stall_body {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        (format!("http://{}/asset", addr), tx, handle)
+    }
+
+    fn short_timeout_agent() -> ureq::Agent {
+        let config = ureq::config::Config::builder()
+            .proxy(None)
+            .timeout_connect(Some(Duration::from_millis(500)))
+            .timeout_recv_response(Some(Duration::from_millis(500)))
+            .timeout_recv_body(Some(Duration::from_millis(200)))
+            .timeout_per_call(Some(Duration::from_millis(800)))
+            .build();
+        ureq::Agent::new_with_config(config)
+    }
+
+    #[test]
+    fn http_body_timeout_errors_promptly_on_stalled_get() {
+        let (url, tx, handle) = spawn_http_server(true);
+        let started = std::time::Instant::now();
+        let res = http_get_string_with(&short_timeout_agent(), &url);
+        let elapsed = started.elapsed();
+        let _ = tx.send(());
+        handle.join().unwrap();
+        assert!(res.is_err(), "stalled body unexpectedly succeeded: {:?}", res);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "stalled body took {:?} to time out",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn http_body_timeout_errors_promptly_on_stalled_download() {
+        let (root, _paths) = temp_paths("e6");
+        let dest = root.join("asset.bin");
+        let (url, tx, handle) = spawn_http_server(true);
+        let started = std::time::Instant::now();
+        let res = http_download_with(&short_timeout_agent(), &url, &dest);
+        let elapsed = started.elapsed();
+        let _ = tx.send(());
+        handle.join().unwrap();
+        assert!(res.is_err(), "stalled download unexpectedly succeeded");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "stalled download took {:?} to time out",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn http_short_timeouts_allow_complete_body() {
+        let (root, _paths) = temp_paths("e6ok");
+        let agent = short_timeout_agent();
+        let (url, tx, handle) = spawn_http_server(false);
+        let text = http_get_string_with(&agent, &url).unwrap();
+        assert_eq!(text, "complete-body");
+        let _ = tx.send(());
+        handle.join().unwrap();
+        let dest = root.join("ok.bin");
+        let (url2, tx2, handle2) = spawn_http_server(false);
+        http_download_with(&agent, &url2, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap().as_slice(), b"complete-body");
+        let _ = tx2.send(());
+        handle2.join().unwrap();
+    }
+
+    // E7
+    #[test]
+    fn bun_lines_warn_when_absolute_env_missing() {
+        let missing = if cfg!(windows) {
+            r"C:\opencode3-zephyr-no-such-dir\bun.exe".to_string()
+        } else {
+            "/opencode3-zephyr-no-such-dir/bun".to_string()
+        };
+        let lines = bun_lines_with(Some(missing.clone()), &[]);
+        let joined = lines.join("\n");
+        assert!(joined.contains("bun effective source: env"), "{}", joined);
+        assert!(joined.contains("WARN OPENCODE_BUN missing"), "{}", joined);
+        assert!(joined.contains(&missing), "{}", joined);
+    }
+
+    #[test]
+    fn bun_lines_relative_and_existing_absolute() {
+        let rel = bun_lines_with(Some("relative/bun.exe".to_string()), &[]);
+        let rel_joined = rel.join("\n");
+        assert!(
+            rel_joined.contains("WARN OPENCODE_BUN set but relative"),
+            "{}",
+            rel_joined
+        );
+        assert!(
+            !rel_joined.contains("WARN OPENCODE_BUN missing"),
+            "{}",
+            rel_joined
+        );
+
+        let (root, _paths) = temp_paths("e7");
+        let existing = root.join("bun-real");
+        fs::write(&existing, b"bin").unwrap();
+        let abs = bun_lines_with(Some(existing.display().to_string()), &[]);
+        let abs_joined = abs.join("\n");
+        assert!(!abs_joined.contains("WARN"), "{}", abs_joined);
+    }
+
+    // E8
+    #[test]
+    fn compat_skips_symlinked_plugin_dir() {
+        let (root, paths) = temp_paths("e8");
+        let plugins = paths.plugins_dir.clone();
+        fs::create_dir_all(plugins.join("good")).unwrap();
+        fs::write(plugins.join("good").join("index.js"), "// server only").unwrap();
+        let external = root.join("external-plugin");
+        fs::create_dir_all(&external).unwrap();
+        fs::write(external.join("index.js"), "// outside").unwrap();
+        let link = plugins.join("evil");
+        if !try_symlink_dir(&external, &link) {
+            return;
+        }
+        assert!(!plugin_dir_within_root(&plugins, &link));
+        assert!(plugin_dir_within_root(&plugins, &plugins.join("good")));
+        let scans = scan_plugins(&plugins, false).unwrap();
+        let evil = scans.iter().find(|s| s.name == "evil").unwrap();
+        assert!(
+            evil.skip_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("symlink"),
+            "evil scan: {:?}",
+            evil.skip_reason
+        );
+        let code = do_compat(&paths, &["--stub".to_string()]);
+        assert_eq!(code, 0);
+        assert!(
+            !external.join("tui.js").exists(),
+            "compat wrote through symlinked plugin dir"
+        );
+        assert!(
+            plugins.join("good").join("tui.js").exists(),
+            "normal plugin should still be stubbed"
+        );
+    }
+
+    // E10
+    #[test]
+    fn swap_defers_when_process_starts_before_swap() {
+        let (root, paths) = temp_paths("e10a");
+        fs::create_dir_all(&paths.install_dir).unwrap();
+        fs::write(paths.install_dir.join("marker.txt"), "old-install").unwrap();
+        let swap_source = root.join("staged-new");
+        fs::create_dir_all(&swap_source).unwrap();
+        fs::write(swap_source.join("marker.txt"), "new-install").unwrap();
+        let staging_base = root.join("staging-test");
+        fs::create_dir_all(&staging_base).unwrap();
+        let mut calls = 0;
+        let status = swap_into_install(
+            &paths,
+            &staging_base,
+            &swap_source,
+            "0.1.0",
+            &ver("9.9.9"),
+            || {
+                calls += 1;
+                true
+            },
+        );
+        assert_eq!(status, MaintainStatus::Deferred);
+        assert_eq!(calls, 1);
+        assert_eq!(
+            fs::read_to_string(paths.install_dir.join("marker.txt")).unwrap(),
+            "old-install"
+        );
+        assert_eq!(
+            fs::read_to_string(swap_source.join("marker.txt")).unwrap(),
+            "new-install"
+        );
+        assert!(!paths.backups_dir.exists());
+        assert!(!staging_base.exists());
+    }
+
+    #[test]
+    fn swap_proceeds_when_probe_false_and_rolls_back_without_valid_exe() {
+        let (root, paths) = temp_paths("e10b");
+        fs::create_dir_all(&paths.install_dir).unwrap();
+        fs::write(paths.install_dir.join("marker.txt"), "old-install").unwrap();
+        let swap_source = root.join("staged-new");
+        fs::create_dir_all(&swap_source).unwrap();
+        fs::write(swap_source.join("marker.txt"), "new-install").unwrap();
+        let staging_base = root.join("staging-test");
+        fs::create_dir_all(&staging_base).unwrap();
+        let mut calls = 0;
+        let status = swap_into_install(
+            &paths,
+            &staging_base,
+            &swap_source,
+            "0.1.0",
+            &ver("9.9.9"),
+            || {
+                calls += 1;
+                false
+            },
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(status, MaintainStatus::Failed);
+        assert_eq!(
+            fs::read_to_string(paths.install_dir.join("marker.txt")).unwrap(),
+            "old-install"
+        );
+        assert!(!staging_base.exists());
+    }
+
+    // E11
+    #[test]
+    fn exit_code_from_status_plain_exit() {
+        let status = if cfg!(windows) {
+            Command::new("cmd").args(["/C", "exit 7"]).status().unwrap()
+        } else {
+            Command::new("sh").args(["-c", "exit 7"]).status().unwrap()
+        };
+        assert_eq!(exit_code_from_status(&status), 7);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_code_from_status_signal_is_128_plus_signal() {
+        let status = Command::new("sh")
+            .args(["-c", "kill -TERM $$"])
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), None);
+        assert_eq!(exit_code_from_status(&status), 128 + 15);
+    }
+
+    // E12
+    #[test]
+    fn stub_write_failure_leaves_no_partial_file() {
+        let (_root, paths) = temp_paths("e12");
+        let plugin = paths.plugins_dir.join("server-only");
+        fs::create_dir_all(&plugin).unwrap();
+        let stub = plugin.join("tui.js");
+        let res = write_stub_new_with(&stub, "server-only", |f, bytes| {
+            f.write_all(&bytes[..12])?;
+            Err(std::io::Error::other("injected write failure"))
+        });
+        assert!(res.is_err());
+        assert!(!stub.exists(), "partial tui.js left behind");
+        let names: Vec<_> = fs::read_dir(&plugin)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(names.is_empty(), "temp file left behind: {:?}", names);
+    }
+
+    #[test]
+    fn stub_write_success_is_complete_and_keeps_existing() {
+        let (_root, paths) = temp_paths("e12b");
+        let plugin = paths.plugins_dir.join("server-only");
+        fs::create_dir_all(&plugin).unwrap();
+        let stub = plugin.join("tui.js");
+        assert!(write_stub_new(&stub, "server-only").unwrap());
+        assert_eq!(
+            fs::read_to_string(&stub).unwrap(),
+            stub_content("server-only")
+        );
+        let names: Vec<_> = fs::read_dir(&plugin)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["tui.js".to_string()]);
+        fs::write(&stub, "existing-tui").unwrap();
+        assert!(!write_stub_new(&stub, "server-only").unwrap());
+        assert_eq!(fs::read_to_string(&stub).unwrap(), "existing-tui");
+    }
+
+    // E14
+    #[test]
+    fn extra_args_rejected_with_usage_exit_2() {
+        let (_root, paths) = temp_paths("e14");
+        let cases: Vec<Vec<String>> = vec![
+            vec!["version".to_string(), "extra".to_string()],
+            vec!["maintain".to_string(), "extra".to_string()],
+            vec!["check".to_string(), "extra".to_string()],
+            vec!["update".to_string(), "extra".to_string()],
+            vec!["selftest".to_string(), "extra".to_string()],
+            vec!["install-shim".to_string(), "extra".to_string()],
+            vec!["doctor".to_string(), "--bogus".to_string()],
+            vec!["compat".to_string(), "--bogus".to_string()],
+        ];
+        for args in &cases {
+            assert_eq!(dispatch(&paths, args), 2, "args {:?}", args);
+        }
+        assert_eq!(dispatch(&paths, &["version".to_string()]), 0);
     }
 }
