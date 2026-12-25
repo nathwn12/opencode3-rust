@@ -8,15 +8,19 @@ No fork of OpenCode. No telemetry. One static binary, ~2.7 MB, no runtime depend
 
 | Platform | Arch | Status |
 | --- | --- | --- |
-| Windows | x86_64 | Primary. Used daily by the maintainer. |
-| Linux | x86_64, aarch64 | Implemented + CI-built on every release. |
+| Windows | x86_64 | Primary. Used daily by the maintainer. CI-built on every release. |
+| Windows | aarch64 | Upstream ships an `aarch64-pc-windows-msvc` asset (preview.9+); the wrapper selects it when built for that target. Release CI does not publish that build yet. |
+| Linux | x86_64 (gnu) | Implemented + CI-built on every release. |
+| Linux | x86_64 (musl) | Upstream ships an `x86_64-unknown-linux-musl` asset; the wrapper selects it when built for a musl target. Release CI does not publish that build yet. |
+| Linux | aarch64 (gnu) | Upstream ships an `aarch64-unknown-linux-gnu` asset; the wrapper selects it when built for that target. Release CI does not publish that build yet. |
+| Linux | aarch64 (musl) | Upstream ships an `aarch64-unknown-linux-musl` asset; the wrapper selects it when built for a musl target. Release CI does not publish that build yet. |
 | macOS | x86_64, aarch64 | Implemented + CI-built on every release. |
 
-Upstream ships no Windows ARM64 or musl Linux build; on those targets `maintain` reports that clearly instead of guessing.
+Release CI currently publishes four wrapper builds and other upstream assets are selected automatically when the wrapper is built for those targets.
 
 ## Quickstart
 
-1. Download the binary for your platform from the [latest release](https://github.com/nathwn12/opencode3-wrapper/releases/latest) — e.g. `opencode3-x86_64-pc-windows-msvc.exe`, `opencode3-x86_64-unknown-linux-gnu`, `opencode3-aarch64-apple-darwin`.
+1. Download the binary for your platform from the [latest release](https://github.com/nathwn12/opencode3-rust/releases/latest) — e.g. `opencode3-x86_64-pc-windows-msvc.exe`, `opencode3-x86_64-unknown-linux-gnu`, `opencode3-aarch64-apple-darwin`.
 2. Put it on your PATH, **or** run `./opencode3 install-shim` to copy it into the default bin directory (`~/.local/bin`, or your Scoop bin on Windows when present). Make sure that directory is on your PATH.
 3. First run downloads the native client:
 
@@ -105,6 +109,9 @@ Defaults derive from `~/.config/opencode` (your existing OpenCode config home) o
 | `OPENCODE3_BACKUPS_DIR` | `<root>/tools/opencode-native-backups` |
 | `OPENCODE3_BIN_DIR` | Scoop bin (`<scoop>/persist/bun/bin`) when present on Windows, else `~/.local/bin` |
 | `OPENCODE3_PLUGINS_DIR` | `<root>/plugins` |
+| `GITHUB_TOKEN` / `GH_TOKEN` | unset (unauthenticated GitHub API: 60 requests/hour per IP) |
+
+Set `GITHUB_TOKEN` (or `GH_TOKEN`) to authenticate releases-API calls and avoid the unauthenticated rate limit. The token is sent only to `api.github.com`, never to asset download URLs.
 
 State (all under the state dir): `wrapper.log` (rotates at 2 MB), `last-check.json`, `maintain.lock`, `originals-baseline.json`, transient `staging-*` folders (always deleted).
 
