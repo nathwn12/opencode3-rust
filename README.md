@@ -56,14 +56,14 @@ Exit codes: `0` ok / up-to-date / deferred, `1` failure, `2` usage error (unexpe
 
 ## How maintain works
 
-1. **Lock.** Single-run lock file (stale after 2h may be stolen). If held: log `DEFERRED`, exit 0.
+1. **Lock.** Single-run lock file (stale after 2h may be stolen). If held: log `DEFERRED`, exit 0. Once held, stale `staging-<pid>-<secs>-<micros>` folders from other processes older than 2h are pruned (`selftest` prunes too).
 2. **Latest.** GitHub releases API for `anomalyco/opencode`, tags `cli-rs-v*`, maximum by semver (prerelease ordering respected).
 3. **Originals guardrail.** SHA256 baseline for any pre-existing `opencode`/`opencode2` binaries in the bin dir. Mismatch warns; the wrapper never writes those files.
 4. **Up-to-date?** Latest == installed and runnable → stamp last-check, exit 0.
 5. **Running?** If a native client session is active, defer (exit 0). The next run retries.
 6. **Download.** Platform tarball + `SHA256SUMS` into staging. Verify against both the API digest and the sums file. Mismatch cleans staging, exits 1.
 7. **Verify staged.** Unpack, require the staged binary to run and report exactly the latest version.
-8. **Swap with rollback.** Current install → `backups/<timestamp>-v<old>`; staged payload → install dir. Any failure swaps the backup back. Re-verify `--version` after the swap.
+8. **Swap with rollback.** Current install → `backups/<timestamp>-v<old>`; staged payload → install dir. Any failure swaps the backup back. Re-verify `--version` after the swap. Works across volumes: if a rename crosses devices, the folder is copied to a temp sibling on the destination volume and renamed into place, and the source is removed only after that commit (a failed restore keeps and logs the backup path).
 9. **Prune** to the newest 2 backups (only timestamp-prefixed dirs directly under the backups root are ever deleted).
 
 The client and its bundled sibling server always move together — never split or replace the sibling alone.
