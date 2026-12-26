@@ -44,7 +44,7 @@ The first argument selects the mode. Any other first argument is passed through 
 | --- | --- |
 | `opencode3 [args...]` | Launch. Missing client → `maintain` inline first. Stale check (≥20h) → detached background `maintain`, then launch immediately. |
 | `opencode3 maintain` | Full updater (below). The only mode that swaps the install folder. Never writes the bin directory. |
-| `opencode3 update` | Same updater, named for the job: installs the latest upstream client when newer. |
+| `opencode3 update` | Same updater, named for the job: installs the latest upstream client when newer, and reports `repaired: reinstalled vX` when the install was rewritten at the same version (for example healing a non-runnable install). Only a real up-to-date check prints `up to date`. |
 | `opencode3 check` | Installed vs latest + system status. Network: releases API only. No download, no swap. |
 | `opencode3 doctor` | Local-only health report that also heals safe local state (log rotation, backups dir, shim copy, originals baseline). `✓`/`!`/`✗` lines; healed fixes print `↻`; nonzero exit only on FAIL. `--heal` accepted (healing is the default). |
 | `opencode3 version` | Wrapper version + native client version. |
@@ -63,7 +63,7 @@ Exit codes: `0` ok / up-to-date / deferred, `1` failure, `2` usage error (unexpe
 5. **Running?** If a native client session is active, defer (exit 0). The next run retries.
 6. **Download.** Platform tarball + `SHA256SUMS` into staging. Verify against both the API digest and the sums file. Mismatch cleans staging, exits 1.
 7. **Verify staged.** Unpack, require the staged binary to run and report exactly the latest version.
-8. **Swap with rollback.** Current install → `backups/<timestamp>-v<old>`; staged payload → install dir. Any failure swaps the backup back. Re-verify `--version` after the swap. Works across volumes: if a rename crosses devices, the folder is copied to a temp sibling on the destination volume and renamed into place, and the source is removed only after that commit (a failed restore keeps and logs the backup path).
+8. **Swap with rollback.** Current install → `backups/<timestamp>-v<old>`; staged payload → install dir. Any failure swaps the backup back. Re-verify `--version` after the swap. Works across volumes: if a rename crosses devices, the folder is copied to a temp sibling on the destination volume and renamed into place, and the source is removed only after that commit (a failed restore keeps and logs the backup path). During a copy, a symlink that Windows refuses with `ERROR_PRIVILEGE_NOT_HELD` (raw 1314, no symlink privilege or Developer Mode) is skipped and the rest of the copy continues; every other symlink error still fails the copy.
 9. **Prune** to the newest 2 backups (only timestamp-prefixed dirs directly under the backups root are ever deleted).
 
 The client and its bundled sibling server always move together — never split or replace the sibling alone.
