@@ -178,6 +178,14 @@ Dependencies are pure-Rust where it matters: `ureq`+rustls (HTTP), `tar`+`flate2
 - **A bad client update:** `maintain` already rolled back automatically. To pin an older client manually, rename the newest folder in the backups dir back to the install dir.
 - **Scheduled/background refresh:** none built in beyond the 20h launch throttle. For unattended updates, schedule `opencode3 maintain` yourself (daily is plenty); it defers safely while a session is running.
 
+## Troubleshooting
+
+- **A launch did nothing and a background refresh was deferred:** a native client session was running, so `maintain` exited `0` with `DEFERRED`. Exit the session and relaunch — the next run retries automatically.
+- **Downloads fail with a GitHub rate-limit error:** unauthenticated releases-API calls are limited per IP. Set `GITHUB_TOKEN` (or `GH_TOKEN`) — it is sent only to `api.github.com`, never to asset download URLs.
+- **Something looks off locally:** run `opencode3 doctor` — it reports health and heals safe local state (log rotation, backups dir, shim copy, originals baseline), printing `✓`/`!`/`✗` lines. Nonzero exit only on FAIL.
+- **Want to check freshness without changing anything:** `opencode3 check` compares installed vs latest using the releases API only — no download, no swap.
+- **Exit `2`:** unexpected extra arguments to a wrapper mode, or `compat` misuse. Wrapper modes take no extra arguments; anything else passes through to the native client.
+
 ## License
 
 MIT. OpenCode itself is MIT by its authors (`anomalyco/opencode`); this wrapper is an independent launcher/updater and is not affiliated with the OpenCode project.
