@@ -9,13 +9,7 @@ Native Rust launcher and self-updater for the OpenCode native client (`anomalyco
 [![CI](https://github.com/nathwn12/opencode3-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/nathwn12/opencode3-rust/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
 
-<a href="#quick-start">Quick start</a> •
-<a href="#modes">Modes</a> •
-<a href="#how-maintain-works">How maintain works</a> •
-<a href="#plugin-compat-layer">Plugin compat</a> •
-<a href="#paths-and-environment-overrides">Config</a> •
-<a href="#build-from-source">Build</a> •
-<a href="#rollback-and-uninstall">Rollback</a>
+[Quick start](#quick-start) • [Modes](#modes) • [How maintain works](#how-maintain-works) • [Plugin compat](#plugin-compat-layer) • [Config](#paths-and-environment-overrides) • [Build](#build-from-source) • [Rollback](#rollback-and-uninstall)
 
 </div>
 
