@@ -13,7 +13,7 @@ Native Rust launcher and self-updater for the OpenCode native client (`anomalyco
 
 </div>
 
-Not a fork of OpenCode. No telemetry. No runtime dependencies beyond Bun for TypeScript plugins ([Bun / OPENCODE_BUN](#bun--opencode_bun-1)).
+Not a fork of OpenCode. No telemetry. No runtime dependencies beyond Bun for TypeScript plugins ([Bun / OPENCODE_BUN](#bun--opencode_bun)).
 
 - **Using it?** [Quick start](#quick-start), then `opencode3 [args...]` as your normal entry point.
 - **Adopting an existing install?** [If you already have OpenCode installed](#if-you-already-have-opencode-installed).
