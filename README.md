@@ -1,8 +1,53 @@
+<div align="center">
+
 # opencode3
 
-A small native Rust launcher and self-updater for the OpenCode native client (`anomalyco/opencode` `cli-rs` releases). Run `opencode3` instead of the raw client binary: it launches your installed OpenCode, keeps it current in the background, verifies every download, and keeps your existing install safe while it works.
+**Launch OpenCode, keep it updated, and keep a working install — with one ~2.7 MB native binary.**
 
-No fork of OpenCode. No telemetry. One static binary, ~2.7 MB, no runtime dependencies beyond a Bun installation for TypeScript plugins (see [Bun](#bun--opencode_bun)).
+Native Rust launcher and self-updater for the OpenCode native client (`anomalyco/opencode` `cli-rs` releases). Run `opencode3` instead of the raw binary: it launches your installed client, refreshes it quietly in the background, verifies every download, and rolls back on failure.
+
+[![CI](https://github.com/nathwn12/opencode3-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/nathwn12/opencode3-rust/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
+
+<a href="#quick-start">Quick start</a> •
+<a href="#modes">Modes</a> •
+<a href="#how-maintain-works">How maintain works</a> •
+<a href="#plugin-compat-layer">Plugin compat</a> •
+<a href="#paths-and-environment-overrides">Config</a> •
+<a href="#build-from-source">Build</a> •
+<a href="#rollback-and-uninstall">Rollback</a>
+
+</div>
+
+Not a fork of OpenCode. No telemetry. No runtime dependencies beyond Bun for TypeScript plugins ([Bun / OPENCODE_BUN](#bun--opencode_bun)).
+
+- **Using it?** [Quick start](#quick-start), then `opencode3 [args...]` as your normal entry point.
+- **Adopting an existing install?** [If you already have OpenCode installed](#if-you-already-have-opencode-installed).
+- **Maintaining or contributing?** [Modes](#modes), [How maintain works](#how-maintain-works), [Build from source](#build-from-source).
+
+## Quick start
+
+1. Download the binary for your platform from the [latest release](https://github.com/nathwn12/opencode3-rust/releases/latest) — e.g. `opencode3-x86_64-pc-windows-msvc.exe`, `opencode3-x86_64-unknown-linux-gnu`, `opencode3-aarch64-apple-darwin`.
+2. Put it on your PATH, **or** run `opencode3 install-shim` to copy it into the default bin directory (`~/.local/bin`, or your Scoop bin on Windows when present). Ensure that directory is on your PATH.
+3. Install the native client and check health:
+
+```sh
+opencode3 maintain   # installs the latest cli-rs client (verified, with backup)
+opencode3 doctor     # health report + auto-heal of safe local state
+opencode3            # launch — your normal entry point from now on
+```
+
+```text
+$ opencode3 version
+opencode3-wrapper v0.3.1
+opencode-native   v0.1.0-preview.9
+```
+
+From then on, plain `opencode3 [args...]` launches OpenCode with inherited stdio and the child's exit code, and refreshes the client in the background at most once per 20 hours.
+
+### If you already have OpenCode installed
+
+Set `OPENCODE3_INSTALL_DIR` to the folder containing `opencode-native[.exe]`. `maintain` adopts that version as current when it matches the latest upstream release, then manages updates from there.
 
 ## Support matrix
 
@@ -16,29 +61,11 @@ No fork of OpenCode. No telemetry. One static binary, ~2.7 MB, no runtime depend
 | Linux | aarch64 (musl) | Upstream ships an `aarch64-unknown-linux-musl` asset; the wrapper selects it when built for a musl target. Release CI does not publish that build yet. |
 | macOS | x86_64, aarch64 | Implemented + CI-built on every release. |
 
-Release CI currently publishes four wrapper builds and other upstream assets are selected automatically when the wrapper is built for those targets.
-
-## Quickstart
-
-1. Download the binary for your platform from the [latest release](https://github.com/nathwn12/opencode3-rust/releases/latest) — e.g. `opencode3-x86_64-pc-windows-msvc.exe`, `opencode3-x86_64-unknown-linux-gnu`, `opencode3-aarch64-apple-darwin`.
-2. Put it on your PATH, **or** run `./opencode3 install-shim` to copy it into the default bin directory (`~/.local/bin`, or your Scoop bin on Windows when present). Make sure that directory is on your PATH.
-3. First run downloads the native client:
-
-   ```sh
-   opencode3 maintain   # installs the latest cli-rs client (verified, with backup)
-   opencode3 doctor     # health report + auto-heal of safe local state
-   opencode3            # launch — this is your normal entry point from now on
-   ```
-
-From then on, plain `opencode3 [args...]` launches OpenCode with inherited stdio and the child's exit code, and quietly refreshes the client in the background at most once per 20 hours.
-
-### If you already have OpenCode installed
-
-Point the wrapper at it instead of downloading: set `OPENCODE3_INSTALL_DIR` to the folder containing `opencode-native[.exe]`. `maintain` will adopt that version as current when it matches the latest upstream release, and manage updates from there.
+Release CI publishes four wrapper builds; other upstream assets are selected automatically when the wrapper is built for those targets.
 
 ## Modes
 
-The first argument selects the mode. Any other first argument is passed through to the native client with all remaining arguments. Wrapper modes reject unexpected extra arguments with exit `2`.
+The first argument selects the mode. Any other first argument passes through to the native client with all remaining arguments. Wrapper modes reject unexpected extra arguments with exit `2`.
 
 | Invocation | Behavior |
 | --- | --- |
@@ -50,11 +77,18 @@ The first argument selects the mode. Any other first argument is passed through 
 | `opencode3 version` | Wrapper version + native client version. |
 | `opencode3 selftest` | Downloads latest to a staging folder, verifies hash + `--version`, deletes staging. Install untouched. |
 | `opencode3 install-shim` | Copies this binary into the bin directory as `opencode3` so it lands on your PATH. |
-| `opencode3 compat [--check]` | Plugin TUI compat layer (below). Explicit only; `maintain` never applies it. |
+| `opencode3 compat [--check] [--stub]` | Plugin TUI compat layer (below). Explicit only; `maintain` never applies it. |
 
 Exit codes: `0` ok / up-to-date / deferred, `1` failure, `2` usage error (unexpected arguments to a wrapper mode, `compat` misuse). `doctor` is nonzero only on FAIL.
 
 ## How maintain works
+
+```text
+opencode3 ──► installed and fresh? ──yes──► launch OpenCode (exit code passed through)
+              │ no / stale ≥20h
+              ▼
+      maintain: lock → latest → download → verify → swap (rollback on failure) → prune
+```
 
 1. **Lock.** Single-run lock file (stale after 2h may be stolen). If held: log `DEFERRED`, exit 0. Once held, stale `staging-<pid>-<secs>-<micros>` folders from other processes older than 2h are pruned (`selftest` prunes too).
 2. **Latest.** GitHub releases API for `anomalyco/opencode`, tags `cli-rs-v*`, maximum by semver (prerelease ordering respected).
@@ -63,14 +97,16 @@ Exit codes: `0` ok / up-to-date / deferred, `1` failure, `2` usage error (unexpe
 5. **Running?** If a native client session is active, defer (exit 0). The next run retries.
 6. **Download.** Platform tarball + `SHA256SUMS` into staging. Verify against both the API digest and the sums file. Mismatch cleans staging, exits 1.
 7. **Verify staged.** Unpack, require the staged binary to run and report exactly the latest version.
-8. **Swap with rollback.** Current install → `backups/<timestamp>-v<old>`; staged payload → install dir. Any failure swaps the backup back. Re-verify `--version` after the swap. Works across volumes: if a rename crosses devices, the folder is copied to a temp sibling on the destination volume and renamed into place, and the source is removed only after that commit (a failed restore keeps and logs the backup path). During a copy, a symlink that Windows refuses with `ERROR_PRIVILEGE_NOT_HELD` (raw 1314, no symlink privilege or Developer Mode) is skipped and the rest of the copy continues; every other symlink error still fails the copy.
+8. **Swap with rollback.** Current install → `backups/<timestamp>-v<old>`; staged payload → install dir. Any failure swaps the backup back. Re-verify `--version` after the swap.
+   - **Cross-volume safe:** if a rename crosses devices, copy to a temp sibling on the destination volume and rename into place; remove the source only after that commit. A failed restore keeps and logs the backup path.
+   - **Symlink privilege:** during a copy, Windows `ERROR_PRIVILEGE_NOT_HELD` (raw 1314, no symlink privilege or Developer Mode) skips that symlink and continues; every other symlink error fails the copy.
 9. **Prune** to the newest 2 backups (only timestamp-prefixed dirs directly under the backups root are ever deleted).
 
 The client and its bundled sibling server always move together — never split or replace the sibling alone.
 
 ## Plugin compat layer
 
-The compat layer mirrors how the upstream client itself loads plugins (carrier model from `anomalyco/opencode` `packages/cli-rs/docs/plugins.md`), validates what it can with upstream's own checker, and only writes files where upstream still needs help.
+The compat layer mirrors how upstream loads plugins (carrier model from `anomalyco/opencode` `packages/cli-rs/docs/plugins.md`), validates with upstream's own checker, and writes only where upstream still needs help.
 
 ```sh
 opencode3 compat --check   # inventory + validation report, zero writes
@@ -87,15 +123,24 @@ opencode3 compat --stub    # force legacy missing-TUI stub generation
 | `SKIP-NOT-PLUGIN` | Hidden entries, `node_modules`, layouts with no plugin markers, symlinked plugin directories (not followed). |
 | `CONFIGURED-*` | Plugins listed in `opencode.jsonc` / `cli.json`, classified from the installed package cache: `HAS-TUI`, `SERVER-ONLY`, or `NOT-FOUND`. |
 
-Rules that never change: an existing `tui.*` is never overwritten; unknown compat arguments exit `2` with zero writes; `maintain` never applies compat (writes reload both hosts, so it stays an explicit operator action); project `.opencode/plugins` directories are never written (that would flip upstream approval hashes) — the scan covers the global plugins directory only.
+**Rules that never change:**
+
+- An existing `tui.*` is never overwritten.
+- Unknown compat arguments exit `2` with zero writes.
+- `maintain` never applies compat (writes reload both hosts, so it stays an explicit operator action).
+- Project `.opencode/plugins` directories are never written (that would flip upstream approval hashes); the scan covers the global plugins directory only.
 
 `doctor` prints the same carrier counts and additionally scans the tail of upstream's log (`<data>/opencode/log`) for `failed to load plugin` lines, warning with count and latest line when present.
 
-> Reload caution: `compat --stub` writes reload both hosts. Run it in a coordinated window with your TUI exited. Rollback: delete the generated `tui.js` stubs.
+> **Reload caution:** `compat --stub` writes reload both hosts. Run it in a coordinated window with your TUI exited. Rollback: delete the generated `tui.js` stubs.
 
 ## Bun / OPENCODE_BUN
 
-TypeScript plugins need a Bun runtime. The native client resolves it via `OPENCODE_BUN`, then its bundled server, then PATH. Wrapper defense-in-depth for the launched child only: respect a set `OPENCODE_BUN` exactly; when unset, inject the first existing candidate (`~/.bun/bin/bun`, Homebrew paths, Scoop on Windows, then PATH). The wrapper never sets persistent user/machine variables. `doctor` prints the effective source and warns on relative or missing values.
+TypeScript plugins need a Bun runtime. The native client resolves it via `OPENCODE_BUN`, then its bundled server, then PATH. Wrapper defense-in-depth for the launched child only:
+
+- **Set `OPENCODE_BUN`:** respected exactly as given.
+- **Unset:** inject the first existing candidate — on Windows: Scoop `current`, the highest versioned Scoop install, then `scoop\shims\bun.exe`; elsewhere: `~/.bun/bin/bun`, `/opt/homebrew/bin/bun`, `/usr/local/bin/bun`, then `bun` on PATH.
+- **Never persistent:** the wrapper does not set user/machine environment variables. `doctor` prints the effective source and warns on relative or missing values.
 
 ## Paths and environment overrides
 
@@ -131,7 +176,7 @@ Dependencies are pure-Rust where it matters: `ureq`+rustls (HTTP), `tar`+`flate2
 
 - **Wrapper:** remove `opencode3` from your PATH/bin dir and delete the state dir. Your OpenCode install is untouched by uninstalling the wrapper.
 - **A bad client update:** `maintain` already rolled back automatically. To pin an older client manually, rename the newest folder in the backups dir back to the install dir.
-- **Scheduled/background refresh:** there is none built in beyond the 20h launch throttle. For unattended updates, schedule `opencode3 maintain` yourself (daily is plenty); it defers safely while a session is running.
+- **Scheduled/background refresh:** none built in beyond the 20h launch throttle. For unattended updates, schedule `opencode3 maintain` yourself (daily is plenty); it defers safely while a session is running.
 
 ## License
 
