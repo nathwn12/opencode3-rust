@@ -1239,6 +1239,7 @@ enum MaintainStatus {
 enum UpdateReport {
     Updated(semver::Version, semver::Version),
     UpToDate(semver::Version),
+    Repaired(semver::Version),
     Installed(semver::Version),
     Unavailable,
     Deferred,
@@ -1251,14 +1252,21 @@ fn update_report(
     after: Option<&semver::Version>,
 ) -> UpdateReport {
     match status {
-        MaintainStatus::Failed => UpdateReport::Failed,
-        MaintainStatus::Deferred => UpdateReport::Deferred,
-        _ => match (before, after) {
-            (Some(b), Some(a)) if b == a => UpdateReport::UpToDate(a.clone()),
-            (Some(b), Some(a)) => UpdateReport::Updated(b.clone(), a.clone()),
-            (None, Some(a)) => UpdateReport::Installed(a.clone()),
-            _ => UpdateReport::Unavailable,
-        },
+        MaintainStatus::Failed => return UpdateReport::Failed,
+        MaintainStatus::Deferred => return UpdateReport::Deferred,
+        _ => {}
+    }
+    match (before, after) {
+        (Some(b), Some(a)) if b == a => {
+            if status == MaintainStatus::Updated {
+                UpdateReport::Repaired(a.clone())
+            } else {
+                UpdateReport::UpToDate(a.clone())
+            }
+        }
+        (Some(b), Some(a)) => UpdateReport::Updated(b.clone(), a.clone()),
+        (None, Some(a)) => UpdateReport::Installed(a.clone()),
+        _ => UpdateReport::Unavailable,
     }
 }
 
@@ -1277,32 +1285,70 @@ fn is_cross_device_error(e: &std::io::Error) -> bool {
     }
 }
 
-fn copy_symlink(from: &Path, to: &Path) -> Result<()> {
-    let target = fs::read_link(from).with_context(|| format!("read link {}", from.display()))?;
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&target, to)
-            .with_context(|| format!("symlink {} -> {}", to.display(), target.display()))?;
-    }
-    #[cfg(windows)]
-    {
-        let is_dir = fs::metadata(from).map(|m| m.is_dir()).unwrap_or(false);
-        let res = if is_dir {
-            std::os::windows::fs::symlink_dir(&target, to)
-        } else {
-            std::os::windows::fs::symlink_file(&target, to)
-        };
-        res.with_context(|| format!("symlink {} -> {}", to.display(), target.display()))?;
-    }
-    Ok(())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SymlinkOutcome {
+    Copied,
+    Skipped,
 }
 
-fn copy_dir_tree(src: &Path, dst: &Path) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CopyOutcome {
+    skipped_symlinks: usize,
+}
+
+/// Windows ERROR_PRIVILEGE_NOT_HELD (1314). Creating a symlink without
+/// SeCreateSymbolicLinkPrivilege or Developer Mode fails with this code; no
+/// Unix errno uses 1314, so the raw-code check is safe on every platform.
+fn is_privilege_error(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(1314)
+}
+
+fn copy_symlink(from: &Path, to: &Path) -> Result<SymlinkOutcome> {
+    copy_symlink_with(from, to, |target, link, is_dir| {
+        #[cfg(unix)]
+        {
+            let _ = is_dir;
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            if is_dir {
+                std::os::windows::fs::symlink_dir(target, link)
+            } else {
+                std::os::windows::fs::symlink_file(target, link)
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link, is_dir);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "symlink unsupported",
+            ))
+        }
+    })
+}
+
+fn copy_symlink_with<F>(from: &Path, to: &Path, link: F) -> Result<SymlinkOutcome>
+where
+    F: FnOnce(&Path, &Path, bool) -> std::io::Result<()>,
+{
+    let target = fs::read_link(from).with_context(|| format!("read link {}", from.display()))?;
+    let is_dir = fs::metadata(from).map(|m| m.is_dir()).unwrap_or(false);
+    match link(&target, to, is_dir) {
+        Ok(()) => Ok(SymlinkOutcome::Copied),
+        Err(e) if is_privilege_error(&e) => Ok(SymlinkOutcome::Skipped),
+        Err(e) => Err(e).with_context(|| format!("symlink {} -> {}", to.display(), target.display())),
+    }
+}
+
+fn copy_dir_tree(src: &Path, dst: &Path) -> Result<CopyOutcome> {
     let meta = fs::symlink_metadata(src).with_context(|| format!("stat {}", src.display()))?;
     if !meta.file_type().is_dir() {
         bail!("copy source is not a directory: {}", src.display());
     }
     fs::create_dir_all(dst).with_context(|| format!("create {}", dst.display()))?;
+    let mut outcome = CopyOutcome::default();
     for entry in fs::read_dir(src).with_context(|| format!("read dir {}", src.display()))? {
         let entry = entry?;
         let from = entry.path();
@@ -1310,9 +1356,11 @@ fn copy_dir_tree(src: &Path, dst: &Path) -> Result<()> {
         let emeta = fs::symlink_metadata(&from).with_context(|| format!("stat {}", from.display()))?;
         let ft = emeta.file_type();
         if ft.is_symlink() {
-            copy_symlink(&from, &to)?;
+            if copy_symlink(&from, &to)? == SymlinkOutcome::Skipped {
+                outcome.skipped_symlinks += 1;
+            }
         } else if ft.is_dir() {
-            copy_dir_tree(&from, &to)?;
+            outcome.skipped_symlinks += copy_dir_tree(&from, &to)?.skipped_symlinks;
         } else if ft.is_file() {
             fs::copy(&from, &to)
                 .with_context(|| format!("copy {} to {}", from.display(), to.display()))?;
@@ -1321,10 +1369,10 @@ fn copy_dir_tree(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     fs::set_permissions(dst, meta.permissions()).with_context(|| format!("chmod {}", dst.display()))?;
-    Ok(())
+    Ok(outcome)
 }
 
-fn copy_dir_atomic(src: &Path, dst: &Path) -> Result<()> {
+fn copy_dir_atomic(src: &Path, dst: &Path) -> Result<CopyOutcome> {
     let parent = dst
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1341,11 +1389,11 @@ fn copy_dir_atomic(src: &Path, dst: &Path) -> Result<()> {
         stub_tmp_seq()
     ));
     let _ = fs::remove_dir_all(&tmp);
-    let result = (|| -> Result<()> {
-        copy_dir_tree(src, &tmp)?;
+    let result = (|| -> Result<CopyOutcome> {
+        let outcome = copy_dir_tree(src, &tmp)?;
         fs::rename(&tmp, dst)
             .with_context(|| format!("rename {} to {}", tmp.display(), dst.display()))?;
-        Ok(())
+        Ok(outcome)
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&tmp);
@@ -1359,12 +1407,28 @@ fn place_dir_with<R: FnMut(&Path, &Path) -> std::io::Result<()>>(
     strict_src_removal: bool,
     rename: &mut R,
 ) -> Result<()> {
+    place_dir_with_remover(src, dst, strict_src_removal, rename, &mut |p| {
+        fs::remove_dir_all(p)
+    })
+}
+
+fn place_dir_with_remover<R, D>(
+    src: &Path,
+    dst: &Path,
+    strict_src_removal: bool,
+    rename: &mut R,
+    remove_src: &mut D,
+) -> Result<()>
+where
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+    D: FnMut(&Path) -> std::io::Result<()>,
+{
     match rename(src, dst) {
         Ok(()) => Ok(()),
         Err(e) if is_cross_device_error(&e) => {
             copy_dir_atomic(src, dst)
                 .with_context(|| format!("cross-volume copy {} to {}", src.display(), dst.display()))?;
-            match fs::remove_dir_all(src) {
+            match remove_src(src) {
                 Ok(()) => Ok(()),
                 Err(re) if strict_src_removal => Err(re).with_context(|| {
                     format!("remove source {} after copy to {}", src.display(), dst.display())
@@ -1376,22 +1440,12 @@ fn place_dir_with<R: FnMut(&Path, &Path) -> std::io::Result<()>>(
     }
 }
 
-#[allow(dead_code)]
-fn place_dir(src: &Path, dst: &Path) -> Result<()> {
-    place_dir_with(src, dst, false, &mut |a, b| fs::rename(a, b))
-}
-
 fn move_dir_with<R: FnMut(&Path, &Path) -> std::io::Result<()>>(
     src: &Path,
     dst: &Path,
     rename: &mut R,
 ) -> Result<()> {
     place_dir_with(src, dst, true, rename)
-}
-
-#[allow(dead_code)]
-fn move_dir(src: &Path, dst: &Path) -> Result<()> {
-    move_dir_with(src, dst, &mut |a, b| fs::rename(a, b))
 }
 
 fn swap_into_install<F: FnMut() -> bool>(
@@ -1652,10 +1706,14 @@ fn maintain_inner_with<F: FnMut() -> bool>(
             log_line(paths, &format!("WARN stamp last-check failed: {}", e));
         }
         clean_dir(&staging_base);
-        log_line(
-            paths,
-            &format!("UPDATED {} -> v{}", installed_label, rel.version_str),
-        );
+        if installed.as_ref() == Some(&rel.version) {
+            log_line(paths, &format!("REPAIRED v{} (reinstalled)", rel.version_str));
+        } else {
+            log_line(
+                paths,
+                &format!("UPDATED {} -> v{}", installed_label, rel.version_str),
+            );
+        }
     }
     status
 }
@@ -1745,6 +1803,10 @@ fn do_update(paths: &Paths, extra: &[String]) -> i32 {
         }
         UpdateReport::UpToDate(a) => {
             println!("{}", rpt_pass(&format!("up to date: v{}", a)));
+            0
+        }
+        UpdateReport::Repaired(a) => {
+            println!("{}", rpt_pass(&format!("repaired: reinstalled v{}", a)));
             0
         }
         UpdateReport::Updated(b, a) => {
@@ -3985,6 +4047,26 @@ mod tests {
             update_report(MaintainStatus::Updated, Some(&v1), None),
             UpdateReport::Unavailable
         );
+        assert_eq!(
+            update_report(MaintainStatus::UpToDate, Some(&v1), Some(&v2)),
+            UpdateReport::Updated(v1.clone(), v2.clone())
+        );
+        assert_eq!(
+            update_report(MaintainStatus::UpToDate, None, Some(&v2)),
+            UpdateReport::Installed(v2.clone())
+        );
+        assert_eq!(
+            update_report(MaintainStatus::Updated, Some(&v1), Some(&v1)),
+            UpdateReport::Repaired(v1.clone())
+        );
+    }
+
+    #[test]
+    fn update_report_updated_same_version_is_repaired_not_up_to_date() {
+        let v1 = ver("0.1.0");
+        let report = update_report(MaintainStatus::Updated, Some(&v1), Some(&v1));
+        assert_ne!(report, UpdateReport::UpToDate(v1.clone()));
+        assert_eq!(report, UpdateReport::Repaired(v1.clone()));
     }
 
     #[test]
@@ -4659,7 +4741,8 @@ mod tests {
             fs::set_permissions(src.join("a.txt"), fs::Permissions::from_mode(0o640)).unwrap();
             fs::set_permissions(src.join("nested"), fs::Permissions::from_mode(0o750)).unwrap();
         }
-        copy_dir_atomic(&src, &dst).unwrap();
+        let outcome = copy_dir_atomic(&src, &dst).unwrap();
+        assert_eq!(outcome, CopyOutcome::default());
         assert_eq!(fs::read(dst.join("a.txt")).unwrap().as_slice(), b"alpha");
         assert_eq!(fs::read(dst.join("nested").join("b.bin")).unwrap().as_slice(), b"beta");
         assert_eq!(fs::read(src.join("a.txt")).unwrap().as_slice(), b"alpha");
@@ -4749,13 +4832,55 @@ mod tests {
     }
 
     #[test]
+    fn privilege_error_predicate_matches_raw_1314_only() {
+        assert!(is_privilege_error(&std::io::Error::from_raw_os_error(1314)));
+        assert!(!is_privilege_error(&std::io::Error::from_raw_os_error(5)));
+        assert!(!is_privilege_error(&std::io::Error::from_raw_os_error(17)));
+        assert!(!is_privilege_error(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[test]
+    fn copy_symlink_skips_privilege_error_but_fails_other_errors() {
+        let (root, _paths) = temp_paths("e5-symlink-priv");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("real.txt"), b"real").unwrap();
+        let link = src.join("link");
+        if !try_symlink_file(&src.join("real.txt"), &link) {
+            return;
+        }
+        let skipped = root.join("skipped");
+        let outcome = copy_symlink_with(&link, &skipped, |_t, _l, _d| {
+            Err(std::io::Error::from_raw_os_error(1314))
+        })
+        .unwrap();
+        assert_eq!(outcome, SymlinkOutcome::Skipped);
+        assert!(!skipped.exists());
+
+        let denied = root.join("denied");
+        let err = copy_symlink_with(&link, &denied, |_t, _l, _d| {
+            Err(std::io::Error::from_raw_os_error(5))
+        })
+        .expect_err("non-privilege symlink error must fail");
+        assert!(format!("{:#}", err).contains("symlink"), "err: {:#}", err);
+        assert!(!denied.exists());
+
+        let copied = root.join("copied");
+        let outcome = copy_symlink_with(&link, &copied, |_t, l, _d| fs::write(l, b"replacement")).unwrap();
+        assert_eq!(outcome, SymlinkOutcome::Copied);
+        assert_eq!(fs::read(&copied).unwrap().as_slice(), b"replacement");
+    }
+
+    #[test]
     fn move_dir_fast_path_and_cross_device_fallback() {
         let (root, _paths) = temp_paths("e9-move");
         let a = root.join("a");
         fs::create_dir_all(a.join("sub")).unwrap();
         fs::write(a.join("sub").join("f.txt"), b"payload").unwrap();
         let b = root.join("b");
-        move_dir(&a, &b).unwrap();
+        move_dir_with(&a, &b, &mut |s: &Path, t: &Path| fs::rename(s, t)).unwrap();
         assert!(!a.exists());
         assert_eq!(fs::read(b.join("sub").join("f.txt")).unwrap().as_slice(), b"payload");
 
@@ -4785,24 +4910,49 @@ mod tests {
         assert!(leftovers.is_empty(), "temp leftovers: {:?}", leftovers);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn move_dir_strict_errors_when_source_removal_fails() {
-        use std::os::unix::fs::PermissionsExt;
+    fn strict_move_reports_source_removal_failure_and_keeps_both_trees() {
         let (root, _paths) = temp_paths("e9-strict");
-        let parent = root.join("parent");
-        let src = parent.join("src");
+        let src = root.join("src");
         let dst = root.join("dst");
-        fs::create_dir_all(&src).unwrap();
-        fs::write(src.join("f.txt"), b"x").unwrap();
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
-        let mut rename = |_s: &Path, _d: &Path| Err::<(), _>(exdev_error());
-        let res = move_dir_with(&src, &dst, &mut rename);
-        let _ = fs::set_permissions(&parent, fs::Permissions::from_mode(0o755));
-        if res.is_ok() {
-            return;
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub").join("f.txt"), b"x").unwrap();
+        let mut exdev = |_s: &Path, _d: &Path| Err::<(), _>(exdev_error());
+        let mut strict_removals = 0;
+        let res = {
+            let mut fail_remove = |_p: &Path| -> std::io::Result<()> {
+                strict_removals += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected source removal failure",
+                ))
+            };
+            place_dir_with_remover(&src, &dst, true, &mut exdev, &mut fail_remove)
+        };
+        assert_eq!(strict_removals, 1);
+        let err = res.expect_err("strict move must surface source removal failure");
+        let msg = format!("{:#}", err);
+        assert!(msg.contains("remove source"), "err: {}", msg);
+        assert!(msg.contains("injected source removal failure"), "err: {}", msg);
+        assert_eq!(fs::read(dst.join("sub").join("f.txt")).unwrap().as_slice(), b"x");
+        assert_eq!(fs::read(src.join("sub").join("f.txt")).unwrap().as_slice(), b"x");
+
+        let dst2 = root.join("dst2");
+        let mut lenient_removals = 0;
+        {
+            let mut fail_remove = |_p: &Path| -> std::io::Result<()> {
+                lenient_removals += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected source removal failure",
+                ))
+            };
+            let mut exdev2 = |_s: &Path, _d: &Path| Err::<(), _>(exdev_error());
+            place_dir_with_remover(&src, &dst2, false, &mut exdev2, &mut fail_remove).unwrap();
         }
-        assert_eq!(fs::read(dst.join("f.txt")).unwrap().as_slice(), b"x");
+        assert_eq!(lenient_removals, 1);
+        assert_eq!(fs::read(dst2.join("sub").join("f.txt")).unwrap().as_slice(), b"x");
+        assert_eq!(fs::read(src.join("sub").join("f.txt")).unwrap().as_slice(), b"x");
     }
 
     #[test]
