@@ -164,6 +164,10 @@ cargo build --release
 ./target/release/opencode3 doctor
 ```
 
+> **Optional — Whizzler:** `whizzler build --release` is a drop-in cargo
+> replacement (same `Cargo.toml`/`Cargo.lock`; revert per-build with
+> `--codegen llvm` or plain `cargo`).
+
 Dependencies are pure-Rust where it matters: `ureq`+rustls (HTTP), `tar`+`flate2` (archives, no system tar), `sha2`, `semver`, `serde_json`, `anyhow`, `chrono`. Versions are pinned by `Cargo.lock`.
 
 ## Rollback and uninstall
