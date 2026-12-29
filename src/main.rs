@@ -5,9 +5,9 @@ use sha2::{Digest, Sha256};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -71,7 +71,10 @@ struct Paths {
 impl Paths {
     fn from_env() -> Self {
         let root = env_or("OPENCODE3_ROOT", default_root());
-        let install_dir = env_or("OPENCODE3_INSTALL_DIR", root.join("tools").join("opencode-native"));
+        let install_dir = env_or(
+            "OPENCODE3_INSTALL_DIR",
+            root.join("tools").join("opencode-native"),
+        );
         let state_dir = env_or(
             "OPENCODE3_STATE_DIR",
             root.join("tools").join("opencode3-wrapper").join("state"),
@@ -204,7 +207,11 @@ fn log_file_only(paths: &Paths, msg: &str) {
         return;
     }
     rotate_log_if_needed(paths);
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(paths.log_file()) {
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths.log_file())
+    {
         let _ = writeln!(f, "[{}] {}", now_rfc3339(), msg);
     }
 }
@@ -480,7 +487,11 @@ fn fetch_latest() -> Result<ReleaseInfo> {
     let wanted = asset_filename(&version_str);
     let available: Vec<String> = assets
         .iter()
-        .filter_map(|a| a.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .filter_map(|a| {
+            a.get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
         .collect();
     let asset_name = pick_asset_name(&available, &version_str).ok_or_else(|| {
         anyhow!(
@@ -498,21 +509,21 @@ fn fetch_latest() -> Result<ReleaseInfo> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("asset {} has no browser_download_url", asset_name))?
         .to_string();
-    let asset_digest = asset
-        .get("digest")
-        .and_then(|v| v.as_str())
-        .map(|d| {
-            d.strip_prefix("sha256:")
-                .or_else(|| d.strip_prefix("SHA256:"))
-                .unwrap_or(d)
-                .to_lowercase()
-        });
+    let asset_digest = asset.get("digest").and_then(|v| v.as_str()).map(|d| {
+        d.strip_prefix("sha256:")
+            .or_else(|| d.strip_prefix("SHA256:"))
+            .unwrap_or(d)
+            .to_lowercase()
+    });
     let sha_url = assets
         .iter()
         .find(|a| {
             a.get("name")
                 .and_then(|v| v.as_str())
-                .map(|n| n.eq_ignore_ascii_case("SHA256SUMS") || n.to_ascii_uppercase().contains("SHA256SUMS"))
+                .map(|n| {
+                    n.eq_ignore_ascii_case("SHA256SUMS")
+                        || n.to_ascii_uppercase().contains("SHA256SUMS")
+                })
                 .unwrap_or(false)
         })
         .and_then(|a| a.get("browser_download_url"))
@@ -619,7 +630,12 @@ fn find_native_exe(root: &Path) -> Option<PathBuf> {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if path.file_name().and_then(|n| n.to_str()).map(|s| s == "opencode-native" || s == "opencode-native.exe").unwrap_or(false) {
+            } else if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s == "opencode-native" || s == "opencode-native.exe")
+                .unwrap_or(false)
+            {
                 return Some(path);
             }
         }
@@ -688,10 +704,8 @@ fn native_running() -> bool {
             continue;
         }
         let tokens: Vec<&str> = line.split_whitespace().collect();
-        if tokens.len() >= 2 {
-            if tokens[1].parse::<i64>().is_ok() {
-                return true;
-            }
+        if tokens.len() >= 2 && tokens[1].parse::<i64>().is_ok() {
+            return true;
         }
         if line.split_whitespace().any(|t| t.parse::<i64>().is_ok()) {
             return true;
@@ -739,7 +753,11 @@ fn originals_lines(paths: &Paths, create_baseline: bool) -> Vec<String> {
         match hash_file(&exe1) {
             Ok(h) => Some(h),
             Err(e) => {
-                lines.push(format!("WARN originals hash failed for {}: {}", exe1.display(), e));
+                lines.push(format!(
+                    "WARN originals hash failed for {}: {}",
+                    exe1.display(),
+                    e
+                ));
                 None
             }
         }
@@ -751,7 +769,11 @@ fn originals_lines(paths: &Paths, create_baseline: bool) -> Vec<String> {
         match hash_file(&exe2) {
             Ok(h) => Some(h),
             Err(e) => {
-                lines.push(format!("WARN originals hash failed for {}: {}", exe2.display(), e));
+                lines.push(format!(
+                    "WARN originals hash failed for {}: {}",
+                    exe2.display(),
+                    e
+                ));
                 None
             }
         }
@@ -768,12 +790,17 @@ fn originals_lines(paths: &Paths, create_baseline: bool) -> Vec<String> {
                         "opencode2Hash": h2,
                         "recordedAt": now_rfc3339()
                     });
-                    match fs::write(&baseline_path, serde_json::to_string_pretty(&obj).unwrap_or_default()) {
+                    match fs::write(
+                        &baseline_path,
+                        serde_json::to_string_pretty(&obj).unwrap_or_default(),
+                    ) {
                         Ok(()) => lines.push(format!(
                             "WARN originals baseline created at {}",
                             baseline_path.display()
                         )),
-                        Err(e) => lines.push(format!("WARN originals baseline write failed: {}", e)),
+                        Err(e) => {
+                            lines.push(format!("WARN originals baseline write failed: {}", e))
+                        }
                     }
                 }
             }
@@ -799,8 +826,14 @@ fn originals_lines(paths: &Paths, create_baseline: bool) -> Vec<String> {
             return lines;
         }
     };
-    let base1 = value.get("opencodeHash").and_then(|v| v.as_str()).unwrap_or("");
-    let base2 = value.get("opencode2Hash").and_then(|v| v.as_str()).unwrap_or("");
+    let base1 = value
+        .get("opencodeHash")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let base2 = value
+        .get("opencode2Hash")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     match (&hash1, &hash2) {
         (Some(h1), Some(h2)) => {
             if h1.eq_ignore_ascii_case(base1) && h2.eq_ignore_ascii_case(base2) {
@@ -992,7 +1025,10 @@ fn heal_shim_lines(paths: &Paths) -> Vec<String> {
 fn shim_lines(paths: &Paths) -> Vec<String> {
     let mut lines = Vec::new();
     if paths.shim_exe().exists() {
-        lines.push(format!("PASS shim exe present: {}", paths.shim_exe().display()));
+        lines.push(format!(
+            "PASS shim exe present: {}",
+            paths.shim_exe().display()
+        ));
     } else {
         lines.push(format!(
             "WARN shim exe absent (pre-cutover expected): {}",
@@ -1162,7 +1198,11 @@ fn acquire_lock(paths: &Paths) -> Result<Option<String>> {
     ensure_state(paths)?;
     let lock_path = paths.lock_file();
     for attempt in 0..2 {
-        match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
             Ok(mut f) => {
                 let token = new_lock_token();
                 if let Err(e) = writeln!(f, "{} {} {}", std::process::id(), now_unix(), token) {
@@ -1178,7 +1218,11 @@ fn acquire_lock(paths: &Paths) -> Result<Option<String>> {
                 let mut stale = false;
                 if let Ok(meta) = fs::metadata(&lock_path) {
                     if let Ok(modified) = meta.modified() {
-                        if modified.elapsed().map(|d| d.as_secs() > 2 * 60 * 60).unwrap_or(false) {
+                        if modified
+                            .elapsed()
+                            .map(|d| d.as_secs() > 2 * 60 * 60)
+                            .unwrap_or(false)
+                        {
                             stale = true;
                         }
                     }
@@ -1223,7 +1267,12 @@ fn download_and_verify(rel: &ReleaseInfo, staging_base: &Path) -> Result<String>
     };
     http_download(&rel.asset_url, &asset_path)
         .with_context(|| format!("download {}", rel.asset_url))?;
-    let hash = verify_sha256(&asset_path, &rel.asset_name, &rel.asset_digest, &sums_content)?;
+    let hash = verify_sha256(
+        &asset_path,
+        &rel.asset_name,
+        &rel.asset_digest,
+        &sums_content,
+    )?;
     Ok(hash)
 }
 
@@ -1338,7 +1387,9 @@ where
     match link(&target, to, is_dir) {
         Ok(()) => Ok(SymlinkOutcome::Copied),
         Err(e) if is_privilege_error(&e) => Ok(SymlinkOutcome::Skipped),
-        Err(e) => Err(e).with_context(|| format!("symlink {} -> {}", to.display(), target.display())),
+        Err(e) => {
+            Err(e).with_context(|| format!("symlink {} -> {}", to.display(), target.display()))
+        }
     }
 }
 
@@ -1353,7 +1404,8 @@ fn copy_dir_tree(src: &Path, dst: &Path) -> Result<CopyOutcome> {
         let entry = entry?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
-        let emeta = fs::symlink_metadata(&from).with_context(|| format!("stat {}", from.display()))?;
+        let emeta =
+            fs::symlink_metadata(&from).with_context(|| format!("stat {}", from.display()))?;
         let ft = emeta.file_type();
         if ft.is_symlink() {
             if copy_symlink(&from, &to)? == SymlinkOutcome::Skipped {
@@ -1368,7 +1420,8 @@ fn copy_dir_tree(src: &Path, dst: &Path) -> Result<CopyOutcome> {
                 .with_context(|| format!("chmod {}", to.display()))?;
         }
     }
-    fs::set_permissions(dst, meta.permissions()).with_context(|| format!("chmod {}", dst.display()))?;
+    fs::set_permissions(dst, meta.permissions())
+        .with_context(|| format!("chmod {}", dst.display()))?;
     Ok(outcome)
 }
 
@@ -1426,12 +1479,17 @@ where
     match rename(src, dst) {
         Ok(()) => Ok(()),
         Err(e) if is_cross_device_error(&e) => {
-            copy_dir_atomic(src, dst)
-                .with_context(|| format!("cross-volume copy {} to {}", src.display(), dst.display()))?;
+            copy_dir_atomic(src, dst).with_context(|| {
+                format!("cross-volume copy {} to {}", src.display(), dst.display())
+            })?;
             match remove_src(src) {
                 Ok(()) => Ok(()),
                 Err(re) if strict_src_removal => Err(re).with_context(|| {
-                    format!("remove source {} after copy to {}", src.display(), dst.display())
+                    format!(
+                        "remove source {} after copy to {}",
+                        src.display(),
+                        dst.display()
+                    )
                 }),
                 Err(_) => Ok(()),
             }
@@ -1524,9 +1582,11 @@ where
             clean_dir(staging_base);
             return MaintainStatus::Failed;
         }
-        let mut candidate = paths
-            .backups_dir
-            .join(format!("{}-v{}", now_stamp(), installed_label.trim_start_matches('v')));
+        let mut candidate = paths.backups_dir.join(format!(
+            "{}-v{}",
+            now_stamp(),
+            installed_label.trim_start_matches('v')
+        ));
         if candidate.exists() {
             candidate = paths.backups_dir.join(format!(
                 "{}-v{}-{}",
@@ -1557,17 +1617,27 @@ where
         other => {
             log_line(
                 paths,
-                &format!("ERROR post-swap --version check failed: {:?}", other.map(|(v, _)| v)),
+                &format!(
+                    "ERROR post-swap --version check failed: {:?}",
+                    other.map(|(v, _)| v)
+                ),
             );
             let failed_dir = staging_base.join("failed-install");
             if let Err(e) = place_dir_with(&paths.install_dir, &failed_dir, false, rename) {
                 log_line(
                     paths,
-                    &format!("ERROR move failed install to {} failed: {:#}", failed_dir.display(), e),
+                    &format!(
+                        "ERROR move failed install to {} failed: {:#}",
+                        failed_dir.display(),
+                        e
+                    ),
                 );
             }
             let rolled = restore_backup(paths, &backup_path, rename);
-            log_line(paths, &format!("rollback after post-swap failure: {}", rolled));
+            log_line(
+                paths,
+                &format!("rollback after post-swap failure: {}", rolled),
+            );
             clean_dir(staging_base);
             return MaintainStatus::Failed;
         }
@@ -1630,7 +1700,13 @@ fn maintain_inner_with<F: FnMut() -> bool>(
     }
     for line in shim_lines(paths) {
         if line.starts_with("WARN") {
-            log_line(paths, &format!("{} (maintain never writes the bin dir; use install-shim)", line));
+            log_line(
+                paths,
+                &format!(
+                    "{} (maintain never writes the bin dir; use install-shim)",
+                    line
+                ),
+            );
         }
     }
     let staging_base = paths.state_dir.join(staging_dir_name());
@@ -1648,7 +1724,10 @@ fn maintain_inner_with<F: FnMut() -> bool>(
         }
     };
     let _ = asset_path;
-    log_line(paths, &format!("verified sha256={} asset={}", hash, rel.asset_name));
+    log_line(
+        paths,
+        &format!("verified sha256={} asset={}", hash, rel.asset_name),
+    );
     let unpack_dir = staging_base.join("unpacked");
     if let Err(e) = unpack_tar_gz(&staging_base.join(&rel.asset_name), &unpack_dir) {
         log_line(paths, &format!("ERROR unpack failed: {}", e));
@@ -1658,7 +1737,10 @@ fn maintain_inner_with<F: FnMut() -> bool>(
     let staged_exe = match find_native_exe(&unpack_dir) {
         Some(p) => p,
         None => {
-            log_line(paths, "ERROR staged opencode-native.exe not found after unpack");
+            log_line(
+                paths,
+                "ERROR staged opencode-native.exe not found after unpack",
+            );
             clean_dir(&staging_base);
             return MaintainStatus::Failed;
         }
@@ -1668,7 +1750,10 @@ fn maintain_inner_with<F: FnMut() -> bool>(
         Some((v, _)) => {
             log_line(
                 paths,
-                &format!("ERROR staged --version v{} != latest v{}", v, rel.version_str),
+                &format!(
+                    "ERROR staged --version v{} != latest v{}",
+                    v, rel.version_str
+                ),
             );
             clean_dir(&staging_base);
             return MaintainStatus::Failed;
@@ -1680,13 +1765,19 @@ fn maintain_inner_with<F: FnMut() -> bool>(
         }
     }
     let swap_source: PathBuf = {
-        let parent = staged_exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| unpack_dir.clone());
+        let parent = staged_exe
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| unpack_dir.clone());
         if parent == unpack_dir {
             unpack_dir.clone()
         } else {
             let normalized = staging_base.join("normalized");
             if let Err(e) = copy_dir_contents(&parent, &normalized) {
-                log_line(paths, &format!("ERROR normalize staged install failed: {}", e));
+                log_line(
+                    paths,
+                    &format!("ERROR normalize staged install failed: {}", e),
+                );
                 clean_dir(&staging_base);
                 return MaintainStatus::Failed;
             }
@@ -1707,7 +1798,10 @@ fn maintain_inner_with<F: FnMut() -> bool>(
         }
         clean_dir(&staging_base);
         if installed.as_ref() == Some(&rel.version) {
-            log_line(paths, &format!("REPAIRED v{} (reinstalled)", rel.version_str));
+            log_line(
+                paths,
+                &format!("REPAIRED v{} (reinstalled)", rel.version_str),
+            );
         } else {
             log_line(
                 paths,
@@ -1767,7 +1861,10 @@ fn do_update(paths: &Paths, extra: &[String]) -> i32 {
         None => "none".to_string(),
     };
     println!("{}", field_row("installed:", 12, &before_label));
-    println!("{}", field_row("latest:", 12, &format!("v{}", rel.version_str)));
+    println!(
+        "{}",
+        field_row("latest:", 12, &format!("v{}", rel.version_str))
+    );
     println!("{}", field_row("asset:", 12, &rel.asset_name));
     println!();
     if native_running() {
@@ -1858,24 +1955,60 @@ fn do_check(paths: &Paths) -> i32 {
     }
     println!("opencode3 check");
     println!();
-    println!("{}", field_row("install_dir:", 12, &paths.install_dir.display().to_string()));
-    println!("{}", field_row("state_dir:", 12, &paths.state_dir.display().to_string()));
-    println!("{}", field_row("backups_dir:", 12, &paths.backups_dir.display().to_string()));
-    println!("{}", field_row("bin_dir:", 12, &paths.bin_dir.display().to_string()));
+    println!(
+        "{}",
+        field_row("install_dir:", 12, &paths.install_dir.display().to_string())
+    );
+    println!(
+        "{}",
+        field_row("state_dir:", 12, &paths.state_dir.display().to_string())
+    );
+    println!(
+        "{}",
+        field_row("backups_dir:", 12, &paths.backups_dir.display().to_string())
+    );
+    println!(
+        "{}",
+        field_row("bin_dir:", 12, &paths.bin_dir.display().to_string())
+    );
     let installed = installed_version(paths);
     let runnable = native_runnable(paths);
     match &installed {
-        Some(v) => println!("{}", field_row("installed:", 12, &format!("v{} runnable={}", v, runnable))),
-        None => println!("{}", field_row("installed:", 12, &format!("none runnable={}", runnable))),
+        Some(v) => println!(
+            "{}",
+            field_row("installed:", 12, &format!("v{} runnable={}", v, runnable))
+        ),
+        None => println!(
+            "{}",
+            field_row("installed:", 12, &format!("none runnable={}", runnable))
+        ),
     }
     if paths.bundled_exe().exists() {
-        println!("{}", rpt_pass(&format!("bundled sibling present: {}", paths.bundled_exe().display())));
+        println!(
+            "{}",
+            rpt_pass(&format!(
+                "bundled sibling present: {}",
+                paths.bundled_exe().display()
+            ))
+        );
     } else {
-        println!("{}", rpt_fail(&format!("bundled sibling missing: {}", paths.bundled_exe().display())));
+        println!(
+            "{}",
+            rpt_fail(&format!(
+                "bundled sibling missing: {}",
+                paths.bundled_exe().display()
+            ))
+        );
     }
     match fs::read_to_string(paths.bundled_version_file()) {
         Ok(t) => println!("bundled opencode.version: {}", t.trim()),
-        Err(_) => println!("{}", rpt_fail(&format!("bundled opencode.version missing: {}", paths.bundled_version_file().display()))),
+        Err(_) => println!(
+            "{}",
+            rpt_fail(&format!(
+                "bundled opencode.version missing: {}",
+                paths.bundled_version_file().display()
+            ))
+        ),
     }
     for line in bun_lines() {
         println!("{}", polish_line(&line));
@@ -1888,7 +2021,10 @@ fn do_check(paths: &Paths) -> i32 {
     }
     match fetch_latest() {
         Ok(rel) => {
-            println!("{}", field_row("latest:", 12, &format!("v{}", rel.version_str)));
+            println!(
+                "{}",
+                field_row("latest:", 12, &format!("v{}", rel.version_str))
+            );
             println!("{}", field_row("asset:", 12, &rel.asset_name));
             let state = check_status(installed.as_ref(), runnable, &rel.version);
             println!("{}", field_row("status:", 12, state));
@@ -1927,55 +2063,133 @@ fn do_doctor(paths: &Paths, extra: &[String]) -> i32 {
     }
     let rotated = rotate_log_if_needed(paths);
     let _ = ensure_state(paths);
-    let _ = OpenOptions::new().create(true).append(true).open(paths.log_file());
+    let _ = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths.log_file());
     let mut fails: i32 = 0;
     let mut healed: i32 = 0;
     println!("opencode3 doctor");
     println!();
-    println!("{}", field_row("install_dir:", 16, &paths.install_dir.display().to_string()));
-    println!("{}", field_row("state_dir:", 16, &paths.state_dir.display().to_string()));
-    println!("{}", field_row("backups_dir:", 16, &paths.backups_dir.display().to_string()));
-    println!("{}", field_row("bin_dir:", 16, &paths.bin_dir.display().to_string()));
-    println!("{}", field_row("log_file:", 16, &paths.log_file().display().to_string()));
-    println!("{}", field_row("baseline_file:", 16, &paths.baseline_file().display().to_string()));
-    println!("{}", field_row("last_check_file:", 16, &paths.last_check_file().display().to_string()));
+    println!(
+        "{}",
+        field_row("install_dir:", 16, &paths.install_dir.display().to_string())
+    );
+    println!(
+        "{}",
+        field_row("state_dir:", 16, &paths.state_dir.display().to_string())
+    );
+    println!(
+        "{}",
+        field_row("backups_dir:", 16, &paths.backups_dir.display().to_string())
+    );
+    println!(
+        "{}",
+        field_row("bin_dir:", 16, &paths.bin_dir.display().to_string())
+    );
+    println!(
+        "{}",
+        field_row("log_file:", 16, &paths.log_file().display().to_string())
+    );
+    println!(
+        "{}",
+        field_row(
+            "baseline_file:",
+            16,
+            &paths.baseline_file().display().to_string()
+        )
+    );
+    println!(
+        "{}",
+        field_row(
+            "last_check_file:",
+            16,
+            &paths.last_check_file().display().to_string()
+        )
+    );
     println!();
     if rotated {
-        println!("{}", rpt_healed("log rotated: wrapper.log -> wrapper.log.old"));
+        println!(
+            "{}",
+            rpt_healed("log rotated: wrapper.log -> wrapper.log.old")
+        );
         healed += 1;
     }
     if paths.install_dir.exists() {
         println!("{}", rpt_pass("install dir exists"));
     } else {
-        println!("{}", rpt_fail(&format!("install dir missing: {}", paths.install_dir.display())));
+        println!(
+            "{}",
+            rpt_fail(&format!(
+                "install dir missing: {}",
+                paths.install_dir.display()
+            ))
+        );
         fails += 1;
     }
     let exe = paths.native_exe();
     if exe.exists() {
-        println!("{}", rpt_pass(&format!("native exe present: {}", exe.display())));
+        println!(
+            "{}",
+            rpt_pass(&format!("native exe present: {}", exe.display()))
+        );
         match run_version(&exe) {
-            Some((v, raw)) => println!("{}", rpt_pass(&format!("native --version exit0: v{} ({})", v, raw.replace('\n', " ")))),
+            Some((v, raw)) => println!(
+                "{}",
+                rpt_pass(&format!(
+                    "native --version exit0: v{} ({})",
+                    v,
+                    raw.replace('\n', " ")
+                ))
+            ),
             None => {
                 println!("{}", rpt_fail("native --version failed or unparseable"));
                 fails += 1;
             }
         }
     } else {
-        println!("{}", rpt_fail(&format!("native exe missing: {}", exe.display())));
-        println!("{}", rpt_warn("hint: run `opencode3 update` to install the latest upstream client"));
+        println!(
+            "{}",
+            rpt_fail(&format!("native exe missing: {}", exe.display()))
+        );
+        println!(
+            "{}",
+            rpt_warn("hint: run `opencode3 update` to install the latest upstream client")
+        );
         fails += 1;
     }
     if paths.bundled_exe().exists() {
-        println!("{}", rpt_pass(&format!("bundled sibling opencode.exe present: {}", paths.bundled_exe().display())));
+        println!(
+            "{}",
+            rpt_pass(&format!(
+                "bundled sibling opencode.exe present: {}",
+                paths.bundled_exe().display()
+            ))
+        );
     } else {
-        println!("{}", rpt_fail(&format!("bundled sibling opencode.exe missing: {}", paths.bundled_exe().display())));
+        println!(
+            "{}",
+            rpt_fail(&format!(
+                "bundled sibling opencode.exe missing: {}",
+                paths.bundled_exe().display()
+            ))
+        );
         println!("{}", rpt_warn("hint: run `opencode3 update` to restore the bundled sibling with the native client"));
         fails += 1;
     }
     match fs::read_to_string(paths.bundled_version_file()) {
-        Ok(t) => println!("{}", rpt_pass(&format!("bundled opencode.version present: {}", t.trim()))),
+        Ok(t) => println!(
+            "{}",
+            rpt_pass(&format!("bundled opencode.version present: {}", t.trim()))
+        ),
         Err(_) => {
-            println!("{}", rpt_fail(&format!("bundled opencode.version missing: {}", paths.bundled_version_file().display())));
+            println!(
+                "{}",
+                rpt_fail(&format!(
+                    "bundled opencode.version missing: {}",
+                    paths.bundled_version_file().display()
+                ))
+            );
             fails += 1;
         }
     }
@@ -2001,24 +2215,49 @@ fn do_doctor(paths: &Paths, extra: &[String]) -> i32 {
         println!("{}", polish_line(&line));
     }
     if paths.state_dir.exists() {
-        println!("{}", rpt_pass(&format!("state dir exists: {}", paths.state_dir.display())));
+        println!(
+            "{}",
+            rpt_pass(&format!("state dir exists: {}", paths.state_dir.display()))
+        );
     } else {
-        println!("{}", rpt_warn(&format!("state dir missing: {}", paths.state_dir.display())));
+        println!(
+            "{}",
+            rpt_warn(&format!("state dir missing: {}", paths.state_dir.display()))
+        );
     }
     if paths.log_file().exists() {
-        println!("{}", rpt_pass(&format!("log file exists: {}", paths.log_file().display())));
+        println!(
+            "{}",
+            rpt_pass(&format!("log file exists: {}", paths.log_file().display()))
+        );
     } else {
-        println!("{}", rpt_warn(&format!("log file missing: {}", paths.log_file().display())));
+        println!(
+            "{}",
+            rpt_warn(&format!("log file missing: {}", paths.log_file().display()))
+        );
     }
     if paths.backups_dir.exists() {
         println!("{}", rpt_pass("backups dir exists"));
     } else {
         match fs::create_dir_all(&paths.backups_dir) {
             Ok(()) => {
-                println!("{}", rpt_healed(&format!("backups dir created: {}", paths.backups_dir.display())));
+                println!(
+                    "{}",
+                    rpt_healed(&format!(
+                        "backups dir created: {}",
+                        paths.backups_dir.display()
+                    ))
+                );
                 healed += 1;
             }
-            Err(e) => println!("{}", rpt_warn(&format!("backups dir absent: {} ({})", paths.backups_dir.display(), e))),
+            Err(e) => println!(
+                "{}",
+                rpt_warn(&format!(
+                    "backups dir absent: {} ({})",
+                    paths.backups_dir.display(),
+                    e
+                ))
+            ),
         }
     }
     for line in plugin_doctor_lines(paths) {
@@ -2046,7 +2285,11 @@ fn do_doctor(paths: &Paths, extra: &[String]) -> i32 {
         "doctor: PASS (warnings allowed)".to_string()
     };
     log_line(paths, &summary);
-    if fails > 0 { 1 } else { 0 }
+    if fails > 0 {
+        1
+    } else {
+        0
+    }
 }
 
 fn do_version(paths: &Paths) -> i32 {
@@ -2061,9 +2304,7 @@ fn do_version(paths: &Paths) -> i32 {
     let value = match installed_version(paths) {
         Some(v) if native_runnable(paths) => format!("v{}", v),
         Some(_) => "present but --version not runnable".to_string(),
-        None if paths.native_exe().exists() => {
-            "present but --version not runnable".to_string()
-        }
+        None if paths.native_exe().exists() => "present but --version not runnable".to_string(),
         None => format!("missing ({})", paths.native_exe().display()),
     };
     println!("{}", field_row("opencode-native", 18, &value));
@@ -2085,7 +2326,10 @@ fn do_selftest(paths: &Paths) -> i32 {
             return 1;
         }
     };
-    println!("selftest latest: v{} asset={}", rel.version_str, rel.asset_name);
+    println!(
+        "selftest latest: v{} asset={}",
+        rel.version_str, rel.asset_name
+    );
     let staging_base = paths.state_dir.join(staging_dir_name());
     if let Err(e) = fs::create_dir_all(&staging_base) {
         println!("FAIL selftest create staging failed: {}", e);
@@ -2097,8 +2341,7 @@ fn do_selftest(paths: &Paths) -> i32 {
         unpack_tar_gz(&staging_base.join(&rel.asset_name), &unpack_dir)?;
         let staged_exe = find_native_exe(&unpack_dir)
             .ok_or_else(|| anyhow!("staged opencode-native.exe not found"))?;
-        let (v, _) = run_version(&staged_exe)
-            .ok_or_else(|| anyhow!("staged --version failed"))?;
+        let (v, _) = run_version(&staged_exe).ok_or_else(|| anyhow!("staged --version failed"))?;
         if v != rel.version {
             bail!("staged --version v{} != latest v{}", v, rel.version_str);
         }
@@ -2124,7 +2367,10 @@ fn do_selftest(paths: &Paths) -> i32 {
             );
             log_line(
                 paths,
-                &format!("selftest PASS latest=v{} sha256={} staged=v{}", rel.version_str, hash, v),
+                &format!(
+                    "selftest PASS latest=v{} sha256={} staged=v{}",
+                    rel.version_str, hash, v
+                ),
             );
             0
         }
@@ -2199,7 +2445,11 @@ fn bun_candidates() -> Vec<(PathBuf, bool)> {
             let cand = base.join(name).join("bun.exe");
             list.push((cand.clone(), cand.exists()));
         }
-        let shims = base.parent().and_then(|apps| apps.parent()).map(|scoop| scoop.join("shims").join("bun.exe")).unwrap_or_else(|| PathBuf::from("bun.exe"));
+        let shims = base
+            .parent()
+            .and_then(|apps| apps.parent())
+            .map(|scoop| scoop.join("shims").join("bun.exe"))
+            .unwrap_or_else(|| PathBuf::from("bun.exe"));
         list.push((shims.clone(), shims.exists()));
         return list;
     }
@@ -2342,7 +2592,11 @@ fn upstream_log_dir() -> PathBuf {
     if let Some(x) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(x).join("opencode").join("log");
     }
-    home_dir().join(".local").join("share").join("opencode").join("log")
+    home_dir()
+        .join(".local")
+        .join("share")
+        .join("opencode")
+        .join("log")
 }
 
 fn plugin_log_failures() -> Vec<String> {
@@ -2385,7 +2639,14 @@ fn compat_decision(
     pkg_has_tui_export: bool,
     check_only: bool,
 ) -> CompatDecision {
-    carrier_decision(None, None, plugin_like, has_tui_file, pkg_has_tui_export, check_only)
+    carrier_decision(
+        None,
+        None,
+        plugin_like,
+        has_tui_file,
+        pkg_has_tui_export,
+        check_only,
+    )
 }
 
 fn stub_content(name: &str) -> String {
@@ -2491,33 +2752,32 @@ fn extract_plugins_specs(text: &str) -> Vec<String> {
     let mut result: Vec<String> = Vec::new();
     let mut idx: usize = 0;
     while idx < tokens.len() {
-        if tokens[idx] == JsoncToken::Str("plugins".to_string()) {
-            if idx + 2 < tokens.len()
-                && tokens[idx + 1] == JsoncToken::Punct(':')
-                && tokens[idx + 2] == JsoncToken::Punct('[')
-            {
-                let mut depth: i32 = 1;
-                let mut j: usize = idx + 3;
-                while j < tokens.len() && depth > 0 {
-                    match &tokens[j] {
-                        JsoncToken::Punct('[') => depth += 1,
-                        JsoncToken::Punct(']') => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
+        if tokens[idx] == JsoncToken::Str("plugins".to_string())
+            && idx + 2 < tokens.len()
+            && tokens[idx + 1] == JsoncToken::Punct(':')
+            && tokens[idx + 2] == JsoncToken::Punct('[')
+        {
+            let mut depth: i32 = 1;
+            let mut j: usize = idx + 3;
+            while j < tokens.len() && depth > 0 {
+                match &tokens[j] {
+                    JsoncToken::Punct('[') => depth += 1,
+                    JsoncToken::Punct(']') => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
                         }
-                        JsoncToken::Str(s) => {
-                            if depth == 1 {
-                                result.push(s.clone());
-                            }
-                        }
-                        JsoncToken::Punct(_) => {}
                     }
-                    j += 1;
+                    JsoncToken::Str(s) => {
+                        if depth == 1 {
+                            result.push(s.clone());
+                        }
+                    }
+                    JsoncToken::Punct(_) => {}
                 }
-                idx = j;
+                j += 1;
             }
+            idx = j;
         }
         idx += 1;
     }
@@ -2538,10 +2798,7 @@ fn parse_plugin_spec(spec: &str) -> (String, Option<String>) {
     }
     if let Some(pos) = spec.rfind('@') {
         if pos > 0 && pos + 1 < spec.len() {
-            return (
-                spec[..pos].to_string(),
-                Some(spec[pos + 1..].to_string()),
-            );
+            return (spec[..pos].to_string(), Some(spec[pos + 1..].to_string()));
         }
     }
     (spec.to_string(), None)
@@ -2566,9 +2823,17 @@ fn scan_one_plugin_dir(path: &Path, name: String, check_only: bool) -> PluginDir
     let script_contract = fs::read_to_string(path.join("plugin.toml"))
         .ok()
         .and_then(|text| plugin_toml_contract(&text));
-    let plugin_like = ["index.js", "index.ts", "index.tsx", "index.mjs", "package.json", "plugin.toml", "init.js"]
-        .iter()
-        .any(|f| path.join(f).is_file());
+    let plugin_like = [
+        "index.js",
+        "index.ts",
+        "index.tsx",
+        "index.mjs",
+        "package.json",
+        "plugin.toml",
+        "init.js",
+    ]
+    .iter()
+    .any(|f| path.join(f).is_file());
     let mut tui_file: Option<String> = None;
     for f in ["tui.js", "tui.ts", "tui.tsx", "tui.mjs"] {
         if path.join(f).is_file() {
@@ -2712,8 +2977,7 @@ enum ConfiguredClass {
 }
 
 fn cache_bases(root: &Path) -> Vec<PathBuf> {
-    let mut bases: Vec<PathBuf> =
-        vec![root.join(".cache").join("opencode").join("npm")];
+    let mut bases: Vec<PathBuf> = vec![root.join(".cache").join("opencode").join("npm")];
     let home = home_dir();
     let home_base = home.join(".cache").join("opencode").join("npm");
     if !bases[0].exists() && home_base.exists() {
@@ -2766,10 +3030,9 @@ fn locate_cache_manifest_in_base(
             } else {
                 let (parent, prefix) = match name.strip_prefix('@') {
                     Some(rest) => match rest.split_once('/') {
-                        Some((scope, plain)) => (
-                            base.join(format!("@{}", scope)),
-                            format!("{}@", plain),
-                        ),
+                        Some((scope, plain)) => {
+                            (base.join(format!("@{}", scope)), format!("{}@", plain))
+                        }
                         None => (base.clone(), format!("{}@", name)),
                     },
                     None => (base.clone(), format!("{}@", name)),
@@ -2883,7 +3146,12 @@ fn configured_report(root: &Path) -> (Vec<String>, (usize, usize, usize)) {
             }
         };
         if class == ConfiguredClass::NotFound {
-            lines.push(format!("configured {}: {} (WARN) {}", spec, cat, path.display()));
+            lines.push(format!(
+                "configured {}: {} (WARN) {}",
+                spec,
+                cat,
+                path.display()
+            ));
         } else {
             lines.push(format!("configured {}: {} {}", spec, cat, path.display()));
         }
@@ -2923,8 +3191,7 @@ fn configured_report(root: &Path) -> (Vec<String>, (usize, usize, usize)) {
 }
 
 fn plugin_doctor_lines(paths: &Paths) -> Vec<String> {
-    let mut lines: Vec<String> =
-        vec![format!("plugins_dir: {}", paths.plugins_dir.display())];
+    let mut lines: Vec<String> = vec![format!("plugins_dir: {}", paths.plugins_dir.display())];
     match scan_plugins(&paths.plugins_dir, true) {
         Ok(scans) => {
             let mut has_tui: usize = 0;
@@ -2936,9 +3203,7 @@ fn plugin_doctor_lines(paths: &Paths) -> Vec<String> {
             for scan in &scans {
                 match scan.decision {
                     CompatDecision::HasTui => has_tui += 1,
-                    CompatDecision::WouldStub | CompatDecision::WouldStubCheck => {
-                        missing_tui += 1
-                    }
+                    CompatDecision::WouldStub | CompatDecision::WouldStubCheck => missing_tui += 1,
                     CompatDecision::SkipNotPlugin => skip += 1,
                     CompatDecision::Script => script += 1,
                     CompatDecision::NativeSkipped => native_skipped += 1,
@@ -3001,11 +3266,7 @@ fn write_stub_new(stub_path: &Path, name: &str) -> std::io::Result<bool> {
 
 /// Write the stub to a temp sibling, then rename it into place. An existing
 /// tui.js is never overwritten, and a failed write leaves no partial file.
-fn write_stub_new_with<W>(
-    stub_path: &Path,
-    name: &str,
-    mut write: W,
-) -> std::io::Result<bool>
+fn write_stub_new_with<W>(stub_path: &Path, name: &str, mut write: W) -> std::io::Result<bool>
 where
     W: FnMut(&mut File, &[u8]) -> std::io::Result<()>,
 {
@@ -3068,7 +3329,9 @@ fn do_compat(paths: &Paths, extra: &[String]) -> i32 {
             "--stub" => force_stub = true,
             _ => {
                 eprintln!("usage: opencode3 compat [--check] [--stub]");
-                eprintln!("inventory + upstream validation; stubs only for older natives or with --stub");
+                eprintln!(
+                    "inventory + upstream validation; stubs only for older natives or with --stub"
+                );
                 return 2;
             }
         }
@@ -3122,7 +3385,12 @@ fn do_compat(paths: &Paths, extra: &[String]) -> i32 {
             CompatDecision::Script => {
                 let exe = paths.native_exe();
                 if exe.exists() {
-                    match Command::new(&exe).arg("plugin").arg("check").arg(&scan.path).output() {
+                    match Command::new(&exe)
+                        .arg("plugin")
+                        .arg("check")
+                        .arg(&scan.path)
+                        .output()
+                    {
                         Ok(out) if out.status.success() => {
                             println!(
                                 "compat {}: {}SCRIPT-OK {}",
@@ -3185,7 +3453,10 @@ fn do_compat(paths: &Paths, extra: &[String]) -> i32 {
                         );
                     }
                     Ok(false) => {
-                        println!("compat {}: {}HAS-TUI tui.js present", scan.name, warn_prefix);
+                        println!(
+                            "compat {}: {}HAS-TUI tui.js present",
+                            scan.name, warn_prefix
+                        );
                     }
                     Err(e) => {
                         had_write_error = true;
@@ -3228,10 +3499,16 @@ fn do_launch(paths: &Paths, args: &[String]) -> i32 {
     let _ = ensure_state(paths);
     let exe = paths.native_exe();
     if !exe.exists() {
-        log_line(paths, "native exe missing; running maintain inline before launch");
+        log_line(
+            paths,
+            "native exe missing; running maintain inline before launch",
+        );
         let _ = do_maintain(paths);
         if !exe.exists() {
-            eprintln!("ERROR native exe still missing after maintain: {}", exe.display());
+            eprintln!(
+                "ERROR native exe still missing after maintain: {}",
+                exe.display()
+            );
             return 1;
         }
     } else if is_stale(read_last_check(paths), now_unix()) {
@@ -3380,7 +3657,12 @@ mod tests {
 
     #[test]
     fn parse_version_str_variants() {
-        assert_eq!(parse_version_str(" 0.1.0-preview.5 \n").unwrap().to_string(), "0.1.0-preview.5");
+        assert_eq!(
+            parse_version_str(" 0.1.0-preview.5 \n")
+                .unwrap()
+                .to_string(),
+            "0.1.0-preview.5"
+        );
         assert_eq!(parse_version_str("v2.4.6").unwrap().to_string(), "2.4.6");
         assert!(parse_version_str("not-a-version").is_none());
     }
@@ -3490,25 +3772,57 @@ mod tests {
     #[test]
     fn carrier_classification_rules() {
         use CompatDecision::*;
-        assert_eq!(carrier_decision(Some("plugin.dll"), None, true, false, false, false), NativeSkipped);
-        assert_eq!(carrier_decision(None, Some("2.0"), true, false, false, false), Script);
-        assert_eq!(carrier_decision(None, Some("2.1"), false, false, false, false), Script);
-        assert_eq!(carrier_decision(None, Some("1.0"), true, true, false, false), HasTui);
-        assert_eq!(carrier_decision(None, Some("1.0"), true, false, false, true), WouldStubCheck);
-        assert_eq!(carrier_decision(None, None, false, false, false, false), SkipNotPlugin);
+        assert_eq!(
+            carrier_decision(Some("plugin.dll"), None, true, false, false, false),
+            NativeSkipped
+        );
+        assert_eq!(
+            carrier_decision(None, Some("2.0"), true, false, false, false),
+            Script
+        );
+        assert_eq!(
+            carrier_decision(None, Some("2.1"), false, false, false, false),
+            Script
+        );
+        assert_eq!(
+            carrier_decision(None, Some("1.0"), true, true, false, false),
+            HasTui
+        );
+        assert_eq!(
+            carrier_decision(None, Some("1.0"), true, false, false, true),
+            WouldStubCheck
+        );
+        assert_eq!(
+            carrier_decision(None, None, false, false, false, false),
+            SkipNotPlugin
+        );
     }
 
     #[test]
     fn toml_contract_and_gate_rules() {
-        assert_eq!(plugin_toml_contract("id = \"x\"\ncontract = \"2.0\"\n").as_deref(), Some("2.0"));
-        assert_eq!(plugin_toml_contract("# contract = \"9\"\nentry = \"init.js\"\n"), None);
+        assert_eq!(
+            plugin_toml_contract("id = \"x\"\ncontract = \"2.0\"\n").as_deref(),
+            Some("2.0")
+        );
+        assert_eq!(
+            plugin_toml_contract("# contract = \"9\"\nentry = \"init.js\"\n"),
+            None
+        );
         let gate_check = |s: &str| parse_version_str(s);
-        assert!(!stub_allowed_for(gate_check("0.1.0-preview.6").as_ref(), false));
+        assert!(!stub_allowed_for(
+            gate_check("0.1.0-preview.6").as_ref(),
+            false
+        ));
         assert!(!stub_allowed_for(gate_check("0.2.0").as_ref(), false));
-        assert!(stub_allowed_for(gate_check("0.1.0-preview.5").as_ref(), false));
+        assert!(stub_allowed_for(
+            gate_check("0.1.0-preview.5").as_ref(),
+            false
+        ));
         assert!(stub_allowed_for(None, false));
         assert!(stub_allowed_for(gate_check("0.2.0").as_ref(), true));
-        assert!(log_line_is_plugin_failure("level=WARN message=\"failed to load plugin\""));
+        assert!(log_line_is_plugin_failure(
+            "level=WARN message=\"failed to load plugin\""
+        ));
         assert!(!log_line_is_plugin_failure("level=INFO watcher started"));
     }
 
@@ -3551,8 +3865,14 @@ mod tests {
     #[test]
     fn baseline_action_cases() {
         use BaselineAction::*;
-        assert_eq!(baseline_action(Some(("a", "b")), Some(("a", "b")), true), Keep);
-        assert_eq!(baseline_action(Some(("a", "b")), Some(("a", "x")), true), Mismatch);
+        assert_eq!(
+            baseline_action(Some(("a", "b")), Some(("a", "b")), true),
+            Keep
+        );
+        assert_eq!(
+            baseline_action(Some(("a", "b")), Some(("a", "x")), true),
+            Mismatch
+        );
         assert_eq!(baseline_action(Some(("a", "b")), None, false), Create);
         assert_eq!(baseline_action(Some(("a", "b")), None, true), Mismatch);
         assert_eq!(baseline_action(None, Some(("a", "b")), true), Unavailable);
@@ -3564,8 +3884,14 @@ mod tests {
         assert_eq!(polish_line("PASS hello"), "\u{2713} PASS   hello");
         assert_eq!(polish_line("WARN hello"), "! WARN   hello");
         assert_eq!(polish_line("FAIL hello"), "\u{2717} FAIL   hello");
-        assert_eq!(polish_line("PASS without trailing"), "\u{2713} PASS   without trailing");
-        assert_eq!(polish_line("plugins scan: has-tui=2"), "plugins scan: has-tui=2");
+        assert_eq!(
+            polish_line("PASS without trailing"),
+            "\u{2713} PASS   without trailing"
+        );
+        assert_eq!(
+            polish_line("plugins scan: has-tui=2"),
+            "plugins scan: has-tui=2"
+        );
         assert_eq!(polish_line("PASS"), "PASS");
     }
 
@@ -3643,10 +3969,7 @@ mod tests {
             "1.10.0".to_string(),
         ];
         assert_eq!(highest_versioned_name(&names), Some("1.10.0".to_string()));
-        assert_eq!(
-            highest_versioned_name(&["current".to_string()]),
-            None
-        );
+        assert_eq!(highest_versioned_name(&["current".to_string()]), None);
     }
 
     #[test]
@@ -3723,15 +4046,15 @@ mod tests {
             parse_plugin_spec("@scope/name"),
             ("@scope/name".to_string(), None)
         );
-        assert_eq!(
-            parse_plugin_spec("name@"),
-            ("name@".to_string(), None)
-        );
+        assert_eq!(parse_plugin_spec("name@"), ("name@".to_string(), None));
     }
 
     #[test]
     fn pkg_exports_tui_detection() {
-        assert!(pkg_has_tui_export("{\"exports\":{\".\":\"./index.js\",\"./tui\":\"./ui.js\"}}").unwrap());
+        assert!(
+            pkg_has_tui_export("{\"exports\":{\".\":\"./index.js\",\"./tui\":\"./ui.js\"}}")
+                .unwrap()
+        );
         assert!(!pkg_has_tui_export("{\"exports\":{\".\":\"./index.js\"}}").unwrap());
         assert!(!pkg_has_tui_export("{\"name\":\"x\"}").unwrap());
         assert!(pkg_has_tui_export("{not json").is_err());
@@ -4089,7 +4412,11 @@ mod tests {
             "deferred maintain must not create staging: {:?}",
             names
         );
-        assert!(names.contains(&"wrapper.log".to_string()), "names: {:?}", names);
+        assert!(
+            names.contains(&"wrapper.log".to_string()),
+            "names: {:?}",
+            names
+        );
         assert_eq!(
             update_report(status, Some(&ver("0.1.0")), Some(&ver("0.1.0"))),
             UpdateReport::Deferred
@@ -4099,7 +4426,11 @@ mod tests {
     // E6
     fn spawn_http_server(
         stall_body: bool,
-    ) -> (String, std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    ) -> (
+        String,
+        std::sync::mpsc::Sender<()>,
+        std::thread::JoinHandle<()>,
+    ) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -4147,7 +4478,11 @@ mod tests {
         let elapsed = started.elapsed();
         let _ = tx.send(());
         handle.join().unwrap();
-        assert!(res.is_err(), "stalled body unexpectedly succeeded: {:?}", res);
+        assert!(
+            res.is_err(),
+            "stalled body unexpectedly succeeded: {:?}",
+            res
+        );
         assert!(
             elapsed < Duration::from_secs(3),
             "stalled body took {:?} to time out",
@@ -4449,7 +4784,9 @@ mod tests {
         fs::create_dir_all(&paths.backups_dir).unwrap();
         fs::create_dir_all(&paths.install_dir).unwrap();
         fs::write(paths.install_dir.join("marker.txt"), "old-install").unwrap();
-        let staging_base = paths.state_dir.join(staging_name(std::process::id(), now_unix(), 1));
+        let staging_base = paths
+            .state_dir
+            .join(staging_name(std::process::id(), now_unix(), 1));
         let swap_source = staging_base.join("unpacked");
         fs::create_dir_all(&swap_source).unwrap();
         fs::write(swap_source.join("marker.txt"), "new-install").unwrap();
@@ -4544,7 +4881,9 @@ mod tests {
         fs::write(paths.install_dir.join("marker.txt"), "old-install").unwrap();
         fs::create_dir_all(paths.install_dir.join("sub")).unwrap();
         fs::write(paths.install_dir.join("sub").join("old.bin"), b"old-nested").unwrap();
-        let staging_base = paths.state_dir.join(staging_name(std::process::id(), now_unix(), 3));
+        let staging_base = paths
+            .state_dir
+            .join(staging_name(std::process::id(), now_unix(), 3));
         let swap_source = staging_base.join("unpacked");
         fs::create_dir_all(&swap_source).unwrap();
         fs::write(swap_source.join("marker.txt"), "new-install").unwrap();
@@ -4563,13 +4902,21 @@ mod tests {
     fn cross_device_error_detection() {
         #[cfg(windows)]
         {
-            assert!(is_cross_device_error(&std::io::Error::from_raw_os_error(17)));
-            assert!(!is_cross_device_error(&std::io::Error::from_raw_os_error(18)));
+            assert!(is_cross_device_error(&std::io::Error::from_raw_os_error(
+                17
+            )));
+            assert!(!is_cross_device_error(&std::io::Error::from_raw_os_error(
+                18
+            )));
         }
         #[cfg(unix)]
         {
-            assert!(is_cross_device_error(&std::io::Error::from_raw_os_error(18)));
-            assert!(!is_cross_device_error(&std::io::Error::from_raw_os_error(17)));
+            assert!(is_cross_device_error(&std::io::Error::from_raw_os_error(
+                18
+            )));
+            assert!(!is_cross_device_error(&std::io::Error::from_raw_os_error(
+                17
+            )));
         }
         assert!(is_cross_device_error(&std::io::Error::from(
             std::io::ErrorKind::CrossesDevices
@@ -4605,7 +4952,12 @@ mod tests {
             fs::read_to_string(paths.install_dir.join("marker.txt")).unwrap(),
             "new-install"
         );
-        assert_eq!(fs::read(paths.install_dir.join("new.bin")).unwrap().as_slice(), b"new-nested");
+        assert_eq!(
+            fs::read(paths.install_dir.join("new.bin"))
+                .unwrap()
+                .as_slice(),
+            b"new-nested"
+        );
         assert!(!swap_source.exists(), "swap source left behind");
         let backups = backup_entries(&paths);
         assert_eq!(backups.len(), 1, "backups: {:?}", backups);
@@ -4614,7 +4966,9 @@ mod tests {
             "old-install"
         );
         assert_eq!(
-            fs::read(backups[0].join("sub").join("old.bin")).unwrap().as_slice(),
+            fs::read(backups[0].join("sub").join("old.bin"))
+                .unwrap()
+                .as_slice(),
             b"old-nested"
         );
         assert!(!staging_base.exists(), "staging_base not cleaned");
@@ -4639,13 +4993,22 @@ mod tests {
             "old-install"
         );
         assert_eq!(
-            fs::read(paths.install_dir.join("sub").join("old.bin")).unwrap().as_slice(),
+            fs::read(paths.install_dir.join("sub").join("old.bin"))
+                .unwrap()
+                .as_slice(),
             b"old-nested"
         );
-        assert!(backup_entries(&paths).is_empty(), "backup should be restored and gone");
+        assert!(
+            backup_entries(&paths).is_empty(),
+            "backup should be restored and gone"
+        );
         assert!(!staging_base.exists(), "staging_base not cleaned");
         let log = fs::read_to_string(paths.log_file()).unwrap_or_default();
-        assert!(log.contains("rollback after post-swap failure: true"), "log:\n{}", log);
+        assert!(
+            log.contains("rollback after post-swap failure: true"),
+            "log:\n{}",
+            log
+        );
     }
 
     #[test]
@@ -4678,11 +5041,22 @@ mod tests {
             fs::read_to_string(paths.install_dir.join("marker.txt")).unwrap(),
             "old-install"
         );
-        assert!(backup_entries(&paths).is_empty(), "backup should be restored and gone");
+        assert!(
+            backup_entries(&paths).is_empty(),
+            "backup should be restored and gone"
+        );
         assert!(!staging_base.exists(), "staging_base not cleaned");
         let log = fs::read_to_string(paths.log_file()).unwrap_or_default();
-        assert!(log.contains("injected install move failure"), "log:\n{}", log);
-        assert!(log.contains("rollback after install move failure: true"), "log:\n{}", log);
+        assert!(
+            log.contains("injected install move failure"),
+            "log:\n{}",
+            log
+        );
+        assert!(
+            log.contains("rollback after install move failure: true"),
+            "log:\n{}",
+            log
+        );
     }
 
     #[test]
@@ -4719,7 +5093,11 @@ mod tests {
         assert!(!paths.install_dir.exists());
         assert!(!staging_base.exists(), "staging_base not cleaned");
         let log = fs::read_to_string(paths.log_file()).unwrap_or_default();
-        assert!(log.contains("rollback after post-swap failure: false"), "log:\n{}", log);
+        assert!(
+            log.contains("rollback after post-swap failure: false"),
+            "log:\n{}",
+            log
+        );
         assert!(
             log.contains("backup retained at") && log.contains(&backups[0].display().to_string()),
             "log:\n{}",
@@ -4744,17 +5122,30 @@ mod tests {
         let outcome = copy_dir_atomic(&src, &dst).unwrap();
         assert_eq!(outcome, CopyOutcome::default());
         assert_eq!(fs::read(dst.join("a.txt")).unwrap().as_slice(), b"alpha");
-        assert_eq!(fs::read(dst.join("nested").join("b.bin")).unwrap().as_slice(), b"beta");
+        assert_eq!(
+            fs::read(dst.join("nested").join("b.bin"))
+                .unwrap()
+                .as_slice(),
+            b"beta"
+        );
         assert_eq!(fs::read(src.join("a.txt")).unwrap().as_slice(), b"alpha");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
-                fs::metadata(dst.join("a.txt")).unwrap().permissions().mode() & 0o777,
+                fs::metadata(dst.join("a.txt"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
                 0o640
             );
             assert_eq!(
-                fs::metadata(dst.join("nested")).unwrap().permissions().mode() & 0o777,
+                fs::metadata(dst.join("nested"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
                 0o750
             );
         }
@@ -4778,7 +5169,9 @@ mod tests {
         fs::write(dst.join("occupied").join("keep.txt"), b"keep").unwrap();
         assert!(copy_dir_atomic(&src, &dst).is_err());
         assert_eq!(
-            fs::read(dst.join("occupied").join("keep.txt")).unwrap().as_slice(),
+            fs::read(dst.join("occupied").join("keep.txt"))
+                .unwrap()
+                .as_slice(),
             b"keep"
         );
         assert!(!dst.join("sub").exists());
@@ -4808,7 +5201,10 @@ mod tests {
         let loop_link = src.join("real").join("loop");
         let loop_made = try_symlink_dir(&src, &loop_link);
         copy_dir_atomic(&src, &dst).unwrap();
-        assert_eq!(fs::read(dst.join("real").join("a.txt")).unwrap().as_slice(), b"alpha");
+        assert_eq!(
+            fs::read(dst.join("real").join("a.txt")).unwrap().as_slice(),
+            b"alpha"
+        );
         let copied_link = dst.join("link-out");
         let lmeta = fs::symlink_metadata(&copied_link).expect("symlink copied as entry");
         assert!(
@@ -4816,7 +5212,10 @@ mod tests {
             "symlink copied as real entry: {:?}",
             lmeta.file_type()
         );
-        assert_eq!(fs::read(outside.join("secret.txt")).unwrap().as_slice(), b"outside-secret");
+        assert_eq!(
+            fs::read(outside.join("secret.txt")).unwrap().as_slice(),
+            b"outside-secret"
+        );
         let outside_names: Vec<_> = fs::read_dir(&outside)
             .unwrap()
             .flatten()
@@ -4868,7 +5267,8 @@ mod tests {
         assert!(!denied.exists());
 
         let copied = root.join("copied");
-        let outcome = copy_symlink_with(&link, &copied, |_t, l, _d| fs::write(l, b"replacement")).unwrap();
+        let outcome =
+            copy_symlink_with(&link, &copied, |_t, l, _d| fs::write(l, b"replacement")).unwrap();
         assert_eq!(outcome, SymlinkOutcome::Copied);
         assert_eq!(fs::read(&copied).unwrap().as_slice(), b"replacement");
     }
@@ -4882,7 +5282,10 @@ mod tests {
         let b = root.join("b");
         move_dir_with(&a, &b, &mut |s: &Path, t: &Path| fs::rename(s, t)).unwrap();
         assert!(!a.exists());
-        assert_eq!(fs::read(b.join("sub").join("f.txt")).unwrap().as_slice(), b"payload");
+        assert_eq!(
+            fs::read(b.join("sub").join("f.txt")).unwrap().as_slice(),
+            b"payload"
+        );
 
         let c = root.join("c");
         let d = root.join("d");
@@ -4933,9 +5336,19 @@ mod tests {
         let err = res.expect_err("strict move must surface source removal failure");
         let msg = format!("{:#}", err);
         assert!(msg.contains("remove source"), "err: {}", msg);
-        assert!(msg.contains("injected source removal failure"), "err: {}", msg);
-        assert_eq!(fs::read(dst.join("sub").join("f.txt")).unwrap().as_slice(), b"x");
-        assert_eq!(fs::read(src.join("sub").join("f.txt")).unwrap().as_slice(), b"x");
+        assert!(
+            msg.contains("injected source removal failure"),
+            "err: {}",
+            msg
+        );
+        assert_eq!(
+            fs::read(dst.join("sub").join("f.txt")).unwrap().as_slice(),
+            b"x"
+        );
+        assert_eq!(
+            fs::read(src.join("sub").join("f.txt")).unwrap().as_slice(),
+            b"x"
+        );
 
         let dst2 = root.join("dst2");
         let mut lenient_removals = 0;
@@ -4951,8 +5364,14 @@ mod tests {
             place_dir_with_remover(&src, &dst2, false, &mut exdev2, &mut fail_remove).unwrap();
         }
         assert_eq!(lenient_removals, 1);
-        assert_eq!(fs::read(dst2.join("sub").join("f.txt")).unwrap().as_slice(), b"x");
-        assert_eq!(fs::read(src.join("sub").join("f.txt")).unwrap().as_slice(), b"x");
+        assert_eq!(
+            fs::read(dst2.join("sub").join("f.txt")).unwrap().as_slice(),
+            b"x"
+        );
+        assert_eq!(
+            fs::read(src.join("sub").join("f.txt")).unwrap().as_slice(),
+            b"x"
+        );
     }
 
     #[test]
@@ -4980,7 +5399,9 @@ mod tests {
         fs::write(stale.join("unpacked").join("x"), b"x").unwrap();
         let fresh = paths.state_dir.join(staging_name(999_998, now - 60, 5));
         fs::create_dir_all(&fresh).unwrap();
-        let mine = paths.state_dir.join(staging_name(std::process::id(), old, 5));
+        let mine = paths
+            .state_dir
+            .join(staging_name(std::process::id(), old, 5));
         fs::create_dir_all(&mine).unwrap();
         let non_matching = paths.state_dir.join(format!("staging-abc-{}-1", old));
         fs::create_dir_all(&non_matching).unwrap();
@@ -5002,10 +5423,20 @@ mod tests {
         }
         assert_eq!(fs::read(&regular).unwrap().as_slice(), b"file-not-dir");
         if link_made {
-            assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
-            assert_eq!(fs::read(outside.join("keep.txt")).unwrap().as_slice(), b"keep");
+            assert!(fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(
+                fs::read(outside.join("keep.txt")).unwrap().as_slice(),
+                b"keep"
+            );
         }
         let second = prune_stale_staging(&paths);
-        assert!(second.is_empty(), "second prune should be a no-op: {:?}", second);
+        assert!(
+            second.is_empty(),
+            "second prune should be a no-op: {:?}",
+            second
+        );
     }
 }
