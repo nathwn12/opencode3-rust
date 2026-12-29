@@ -159,8 +159,8 @@ State (all under the state dir): `wrapper.log` (rotates at 2 MB), `last-check.js
 Requires a Rust toolchain (stable) — `ring` (via rustls) builds on Windows MSVC, Linux, and macOS.
 
 ```sh
-cargo test
-cargo build --release
+cargo test --locked
+cargo build --release --locked
 ./target/release/opencode3 doctor
 ```
 
