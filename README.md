@@ -2,7 +2,7 @@
 
 # opencode3
 
-**Launch OpenCode, keep it updated, and keep a working install — with one ~2.7 MB native binary.**
+**Launch OpenCode, keep it updated, and keep a working install — with one small native binary (~4 MB on Windows; 4.0–6.5 MB across platforms).**
 
 Native Rust launcher and self-updater for the OpenCode native client (`anomalyco/opencode` `cli-rs` releases). Run `opencode3` instead of the raw binary: it launches your installed client, refreshes it quietly in the background, verifies every download, and rolls back on failure.
 
@@ -33,7 +33,7 @@ opencode3            # launch — your normal entry point from now on
 
 ```text
 $ opencode3 version
-opencode3-wrapper v0.3.1
+opencode3-wrapper v0.3.2
 opencode-native   v0.1.0-preview.9
 ```
 
