@@ -2,7 +2,7 @@
 
 # opencode3
 
-**Launch OpenCode, keep it updated, and keep a working install — with one small native binary (~4 MB on Windows; 4.0–6.5 MB across platforms).**
+**Launch OpenCode, keep it updated, and keep a working install — with one small native binary (~4 MB on Windows; 4.0–6.5 MB across v0.3.2 builds).**
 
 Native Rust launcher and self-updater for the OpenCode native client (`anomalyco/opencode` `cli-rs` releases). Run `opencode3` instead of the raw binary: it launches your installed client, refreshes it quietly in the background, verifies every download, and rolls back on failure.
 
@@ -21,8 +21,13 @@ Not a fork of OpenCode. No telemetry. No runtime dependencies beyond Bun for Typ
 
 ## Quick start
 
-1. Download the binary for your platform from the [latest release](https://github.com/nathwn12/opencode3-rust/releases/latest) — e.g. `opencode3-x86_64-pc-windows-msvc.exe`, `opencode3-x86_64-unknown-linux-gnu`, `opencode3-aarch64-apple-darwin`.
-2. Put it on your PATH, **or** run `opencode3 install-shim` to copy it into the default bin directory (`~/.local/bin`, or your Scoop bin on Windows when present). Ensure that directory is on your PATH.
+1. Choose your platform’s binary from the [latest release](https://github.com/nathwn12/opencode3-rust/releases/latest). For Windows x64, download v0.3.2 with PowerShell in an empty folder.
+
+   ```powershell
+   Invoke-WebRequest -Uri 'https://github.com/nathwn12/opencode3-rust/releases/download/v0.3.2/opencode3-x86_64-pc-windows-msvc.exe' -OutFile .\opencode3.exe
+   ```
+
+2. From that folder, run `.\opencode3.exe install-shim` in PowerShell. On Linux or macOS, rename the download to `opencode3`, run `chmod +x ./opencode3`, then run `./opencode3 install-shim`. Ensure the printed [bin directory](#paths-and-environment-overrides) is on your PATH. You can also place the renamed executable directly in a directory on your PATH.
 3. Install the native client and check health:
 
 ```sh
@@ -47,15 +52,15 @@ Set `OPENCODE3_INSTALL_DIR` to the folder containing `opencode-native[.exe]`. `m
 
 | Platform | Arch | Status |
 | --- | --- | --- |
-| Windows | x86_64 | Primary. Used daily by the maintainer. CI-built on every release. |
+| Windows | x86_64 | Primary. Used daily by the maintainer. Built by the current release workflow. |
 | Windows | aarch64 | Upstream ships an `aarch64-pc-windows-msvc` asset (preview.9+); the wrapper selects it when built for that target. Release CI does not publish that build yet. |
-| Linux | x86_64 (gnu) | Implemented + CI-built on every release. |
+| Linux | x86_64 (gnu) | Published in v0.3.2. The current release workflow omits this target. |
 | Linux | x86_64 (musl) | Upstream ships an `x86_64-unknown-linux-musl` asset; the wrapper selects it when built for a musl target. Release CI does not publish that build yet. |
 | Linux | aarch64 (gnu) | Upstream ships an `aarch64-unknown-linux-gnu` asset; the wrapper selects it when built for that target. Release CI does not publish that build yet. |
 | Linux | aarch64 (musl) | Upstream ships an `aarch64-unknown-linux-musl` asset; the wrapper selects it when built for a musl target. Release CI does not publish that build yet. |
-| macOS | x86_64, aarch64 | Implemented + CI-built on every release. |
+| macOS | x86_64, aarch64 | Both published in v0.3.2. The current release workflow omits both targets. |
 
-Release CI publishes four wrapper builds; other upstream assets are selected automatically when the wrapper is built for those targets.
+The [v0.3.2 release](https://github.com/nathwn12/opencode3-rust/releases/tag/v0.3.2) includes four wrapper builds. The current release workflow builds only Windows x86_64. Wrappers built for other supported targets select the corresponding upstream assets automatically.
 
 ## Modes
 
@@ -70,7 +75,7 @@ The first argument selects the mode. Any other first argument passes through to 
 | `opencode3 doctor` | Local-only health report that also heals safe local state (log rotation, backups dir, shim copy, originals baseline). `✓`/`!`/`✗` lines; healed fixes print `↻`; nonzero exit only on FAIL. `--heal` accepted (healing is the default). |
 | `opencode3 version` | Wrapper version + native client version. |
 | `opencode3 selftest` | Downloads latest to a staging folder, verifies hash + `--version`, deletes staging. Install untouched. |
-| `opencode3 install-shim` | Copies this binary into the bin directory as `opencode3` so it lands on your PATH. |
+| `opencode3 install-shim` | Copies this binary into the bin directory as `opencode3` (`opencode3.exe` on Windows). Add that directory to your PATH if needed. |
 | `opencode3 compat [--check] [--stub]` | Plugin TUI compat layer (below). Explicit only; `maintain` never applies it. |
 
 Exit codes: `0` ok / up-to-date / deferred, `1` failure, `2` usage error (unexpected arguments to a wrapper mode, `compat` misuse). `doctor` is nonzero only on FAIL.
