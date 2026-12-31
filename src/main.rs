@@ -2631,24 +2631,6 @@ fn plugin_log_failures() -> Vec<String> {
         .collect()
 }
 
-#[allow(dead_code)]
-fn compat_decision(
-    _name: &str,
-    plugin_like: bool,
-    has_tui_file: bool,
-    pkg_has_tui_export: bool,
-    check_only: bool,
-) -> CompatDecision {
-    carrier_decision(
-        None,
-        None,
-        plugin_like,
-        has_tui_file,
-        pkg_has_tui_export,
-        check_only,
-    )
-}
-
 fn stub_content(name: &str) -> String {
     let id = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string());
     format!(
@@ -3684,7 +3666,7 @@ mod tests {
         ];
         let (ver_str2, _) = select_latest(&tags2).unwrap();
         assert_eq!(ver_str2, "0.1.0");
-        assert!(select_latest(&vec!["other-v1.0.0".to_string()]).is_none());
+        assert!(select_latest(&["other-v1.0.0".to_string()]).is_none());
     }
 
     #[test]
@@ -3973,29 +3955,29 @@ mod tests {
     }
 
     #[test]
-    fn compat_decision_cases() {
+    fn carrier_decision_core_cases() {
         assert_eq!(
-            compat_decision("x", false, true, true, false),
+            carrier_decision(None, None, false, true, true, false),
             CompatDecision::SkipNotPlugin
         );
         assert_eq!(
-            compat_decision("x", true, true, false, false),
+            carrier_decision(None, None, true, true, false, false),
             CompatDecision::HasTui
         );
         assert_eq!(
-            compat_decision("x", true, false, true, true),
+            carrier_decision(None, None, true, false, true, true),
             CompatDecision::HasTui
         );
         assert_eq!(
-            compat_decision("x", true, false, false, false),
+            carrier_decision(None, None, true, false, false, false),
             CompatDecision::WouldStub
         );
         assert_eq!(
-            compat_decision("x", true, false, false, true),
+            carrier_decision(None, None, true, false, false, true),
             CompatDecision::WouldStubCheck
         );
         assert_eq!(
-            compat_decision("x", false, false, false, true),
+            carrier_decision(None, None, false, false, false, true),
             CompatDecision::SkipNotPlugin
         );
     }
@@ -4144,7 +4126,6 @@ mod tests {
         }
     }
 
-    // E1
     #[test]
     fn shim_copy_replaces_symlink_without_touching_target() {
         let (root, paths) = temp_paths("e1-symlink");
@@ -4210,7 +4191,6 @@ mod tests {
         }
     }
 
-    // E2
     #[test]
     fn doctor_mismatch_warns_and_keeps_baseline() {
         let (_root, paths) = temp_paths("e2");
@@ -4251,7 +4231,6 @@ mod tests {
         );
     }
 
-    // E3 + E15
     #[test]
     fn check_status_and_stamp_only_when_up_to_date() {
         let v1 = ver("0.1.0");
@@ -4284,7 +4263,6 @@ mod tests {
         );
     }
 
-    // E4
     #[test]
     fn lock_release_requires_matching_token() {
         let (_root, paths) = temp_paths("e4");
@@ -4330,7 +4308,6 @@ mod tests {
         assert_eq!(text.split_whitespace().nth(2), Some(token.as_str()));
     }
 
-    // E5
     fn fake_release(version: &str) -> ReleaseInfo {
         ReleaseInfo {
             version_str: version.to_string(),
@@ -4423,7 +4400,6 @@ mod tests {
         );
     }
 
-    // E6
     fn spawn_http_server(
         stall_body: bool,
     ) -> (
@@ -4525,7 +4501,6 @@ mod tests {
         handle2.join().unwrap();
     }
 
-    // E7
     #[test]
     fn bun_lines_warn_when_absolute_env_missing() {
         let missing = if cfg!(windows) {
@@ -4563,7 +4538,6 @@ mod tests {
         assert!(!abs_joined.contains("WARN"), "{}", abs_joined);
     }
 
-    // E8
     #[test]
     fn compat_skips_symlinked_plugin_dir() {
         let (root, paths) = temp_paths("e8");
@@ -4601,7 +4575,6 @@ mod tests {
         );
     }
 
-    // E10
     #[test]
     fn swap_defers_when_process_starts_before_swap() {
         let (root, paths) = temp_paths("e10a");
@@ -4669,7 +4642,6 @@ mod tests {
         assert!(!staging_base.exists());
     }
 
-    // E11
     #[test]
     fn exit_code_from_status_plain_exit() {
         let status = if cfg!(windows) {
@@ -4691,7 +4663,6 @@ mod tests {
         assert_eq!(exit_code_from_status(&status), 128 + 15);
     }
 
-    // E12
     #[test]
     fn stub_write_failure_leaves_no_partial_file() {
         let (_root, paths) = temp_paths("e12");
@@ -4734,7 +4705,6 @@ mod tests {
         assert_eq!(fs::read_to_string(&stub).unwrap(), "existing-tui");
     }
 
-    // E14
     #[test]
     fn extra_args_rejected_with_usage_exit_2() {
         let (_root, paths) = temp_paths("e14");
@@ -4754,7 +4724,6 @@ mod tests {
         assert_eq!(dispatch(&paths, &["version".to_string()]), 0);
     }
 
-    // E9
     fn staging_name(pid: u32, secs: i64, micros: u64) -> String {
         format!("staging-{}-{}-{}", pid, secs, micros)
     }
@@ -4825,7 +4794,6 @@ mod tests {
         let _ = fs::remove_dir_all(&alt);
     }
 
-    // E13
     #[test]
     fn maintain_prunes_stale_staging_before_download() {
         let (_root, paths) = temp_paths("e13-regress");
